@@ -1,0 +1,1291 @@
+"""Unit tests for the pure-Python headless DBL client (zero network / zero emulator)."""
+
+from __future__ import annotations
+
+import base64
+import gzip
+import json
+import struct
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from frown.headless.auth import (
+    AccountCredentials,
+    build_bnid_login_url,
+    build_capy_url,
+    extract_bnid_code,
+    import_ecd_file,
+    list_accounts,
+    load_account,
+    parse_capy_payload,
+    save_account,
+)
+from frown.headless.protocol import (
+    CMD_CHECK_NEW_DAY,
+    CMD_EXECUTE_GASHA,
+    CMD_GET_HOME_INFO,
+    CMD_GET_ITEMS_PROTO,
+    CMD_GET_MISSION_REWARD_BULK_PROTO,
+    CMD_GET_PRESENT_BOX_PROTO,
+    CMD_GET_RESULT_STORY_BATTLE_PROTO,
+    CMD_GET_STORY_MODE_STATUS_PROTO,
+    CMD_GET_USER_CODE,
+    CMD_GET_VERSION,
+    CMD_PLAY_STORY_BATTLE,
+    CMD_RECEIVE_PRESENT_BOX_PROTO,
+    CMD_SET_OPTIONS,
+    CMD_SET_VALUE,
+    CMD_SET_VALUE_RESERVED,
+    CMD_UPDATE_PARTY_INFO,
+    CMD_UPDATE_RAID_STORY_STATUS_PROTO,
+    CMD_UPDATE_USER_NAME,
+    CMD_UPLOAD_MISSION_PROGRESS_PROTO,
+    HeadlessApiClient,
+    calc_crc,
+    decode_vlong,
+    encode_bytes_list,
+    encode_str,
+    encode_vlong,
+    frame_packet,
+)
+from frown.headless.runner import HeadlessRunner
+from frown.headless.tutorial import complete_tutorial
+
+
+def _make_common(achieved: int = 0) -> bytes:
+    return struct.pack("<Q", 1797530000000) + encode_vlong(0) + bytes([achieved & 0xFF])
+
+
+def _proto_varint(n: int) -> bytes:
+    if n < 0:
+        n &= (1 << 64) - 1
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _pf_varint(fn: int, v: int) -> bytes:
+    return _proto_varint((fn << 3) | 0) + _proto_varint(v)
+
+
+def _pf_bytes(fn: int, b: bytes) -> bytes:
+    return _proto_varint((fn << 3) | 2) + _proto_varint(len(b)) + b
+
+
+class FakeTransport:
+    """In-memory RPC mock for HeadlessApiClient."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[tuple[int, bytes]] = []
+        self.closed = False
+
+    def rpc(self, cmd_id: int, payload: bytes = b"") -> tuple[int, bytes]:
+        self.calls.append((cmd_id, payload))
+        return self.handler(cmd_id, payload)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+# ------------------------------------------------------------------ Wire protocol tests
+
+
+def test_vlong_and_crc_match_live_captures():
+    assert encode_vlong(0) == b"\x80"
+    assert encode_vlong(114) == bytes([0x32, 0x81])
+    assert encode_vlong(4536) == bytes([0x38, 0xC6])
+    for v in (0, 1, 63, 64, 114, 255, 4536, 16384, 999999):
+        enc = encode_vlong(v)
+        dec, pos = decode_vlong(enc, 0)
+        assert dec == v and pos == len(enc)
+
+    # Verified SendCapyVerification response body: 0500 0200000000000000 0000 -> CRC = 0xfff8 (f8 ff)
+    body = bytes.fromhex("050002000000000000000000")
+    assert calc_crc(body) == 0xFFF8
+    pkt = frame_packet(body)
+    assert pkt == bytes.fromhex("8c050002000000000000000000f8ff")
+
+
+# ------------------------------------------------------------------ Auth & onboarding tests
+
+
+def test_capy_url_and_payload_parsing():
+    # Verified against CapyDialog.GetHashBase64 (base64(sha1(guid)))
+    url1 = build_capy_url("00000000-0000-4000-8000-000000000001", lang="en")
+    assert url1 == "https://li2vou0jaeghu5al.dblgnds.channel.or.jp/login.php?u=Mp7E9EPp3XUxn3cIFsXB7jN/ITQ=&lang=en"
+    url2 = build_capy_url("11111111-2222-3333-4444-555555555555", lang="en")
+    assert url2 == "https://li2vou0jaeghu5al.dblgnds.channel.or.jp/login.php?u=l9IvhlJXHEKslNZJNrp406vOEoI=&lang=en"
+
+    raw_obj = {
+        "region": "EU",
+        "status": 0,
+        "d": base64.b64encode(b"A" * 256).decode(),
+        "s": base64.b64encode(b"B" * 256).decode(),
+    }
+    raw_json = json.dumps(raw_obj)
+    b64_json = base64.b64encode(raw_json.encode()).decode()
+
+    p1 = parse_capy_payload(raw_json)
+    p2 = parse_capy_payload(b64_json)
+    assert p1 == p2
+    assert p1["region"] == "EU"
+    assert p1["d"] == b"A" * 256
+    assert p1["s"] == b"B" * 256
+
+
+def test_bnid_url_and_code_extraction():
+    url = build_bnid_login_url()
+    assert "account.bandainamcoid.com/login.html" in url
+    assert "client_id=lgndsdt_ww" in url
+    assert extract_bnid_code("https://dble.bn-ent.net/?code=abc123XYZ&state=1") == "abc123XYZ"
+    assert extract_bnid_code("bare_code_999") == "bare_code_999"
+
+
+def test_account_store_isolation_and_ecd_import(tmp_path: Path):
+    c1 = AccountCredentials(name="acc1", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    c2 = AccountCredentials(name="acc2", guid="33333333-3333-3333-3333-333333333333", key="44444444-4444-4444-4444-444444444444")
+    save_account(c1, accounts_dir=tmp_path)
+    save_account(c2, accounts_dir=tmp_path)
+    assert [a.name for a in list_accounts(accounts_dir=tmp_path)] == ["acc1", "acc2"]
+    assert load_account("acc1", accounts_dir=tmp_path).guid == c1.guid
+    assert load_account("acc2", accounts_dir=tmp_path).guid == c2.guid
+
+    # Test bitwise-NOT ecd file import
+    ecd_json = json.dumps({
+        "guid_": "11111111-2222-3333-4444-555555555555",
+        "key_": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "region_": "EU",
+        "loginLanguage_": "EN",
+        "uid_": 12345,
+        "playerId_": "1234567890",
+        "playerName_": "FrownFresh",
+    }).encode("utf-8")
+    ecd_path = tmp_path / "ecd_sample"
+    ecd_path.write_bytes(bytes(b ^ 0xFF for b in ecd_json))
+    imp = import_ecd_file("fresh_imp", ecd_path, accounts_dir=tmp_path)
+    assert imp.guid == "11111111-2222-3333-4444-555555555555"
+    assert imp.player_name == "FrownFresh"
+
+
+# ------------------------------------------------------------------ CC Guard & PartyInfo wire encoding
+
+
+def test_gasha_cc_guard_refuses_paid_banners():
+    tr = FakeTransport(lambda cid, pl: (0, _make_common()))
+    api = HeadlessApiClient("fake", 34210, transport=tr)
+    with pytest.raises(ValueError, match="only permits free tutorial gashaId=101"):
+        api.execute_free_tutorial_gasha(99999)
+    assert tr.calls == []
+    res = api.execute_free_tutorial_gasha(101)
+    assert res["ok"] is True
+    assert tr.calls[0][0] == CMD_EXECUTE_GASHA
+
+
+def test_update_party_info_exact_wire_length():
+    captured: list[bytes] = []
+
+    def handler(cid: int, pl: bytes):
+        captured.append(pl)
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    api.update_party_info([9000, 191, -1, -1, -1, -1], party_id=0, party_name="Party1", nonce=1797529080054)
+    # Exact byte length verified against live Phase 2 capture (189 bytes payload = 199 total with 10B header)
+    assert len(captured[0]) == 189
+    assert captured[0].startswith(bytes.fromhex("008650617274793186282301"))
+
+
+# ------------------------------------------------------------------ Tutorial replay tests
+
+
+def test_complete_tutorial_full_and_idempotent():
+    state = {"tutorial_first": "0", "player_name": "", "owned": [9000]}
+
+    def make_items_body() -> bytes:
+        proto = b"".join(_pf_bytes(1, _pf_varint(1, c) + _pf_varint(2, 100)) for c in state["owned"])
+        proto += _pf_bytes(15, _pf_bytes(1, b"tutorial_first") + _pf_bytes(2, state["tutorial_first"].encode()))
+        gz = gzip.compress(proto)
+        return _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gz)
+
+    def make_home_body() -> bytes:
+        return (
+            _make_common()
+            + encode_str("1234567890")
+            + encode_str(state["player_name"])
+            + struct.pack("<qihhhqihh", 0, 1, 10, 10, 1200, 0, 10, 0, 11)
+        )
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_ITEMS_PROTO:
+            return 0, make_items_body()
+        if cid == CMD_GET_HOME_INFO:
+            return 0, make_home_body()
+        if cid == CMD_GET_USER_CODE:
+            return 0, _make_common() + encode_str("1234567890") + encode_str("abcd1234")
+        if cid in (CMD_SET_OPTIONS, CMD_GET_VERSION, CMD_CHECK_NEW_DAY):
+            return 0, _make_common()
+        if cid == CMD_SET_VALUE:
+            # decode key & value
+            kl, pos = decode_vlong(pl, 0)
+            k = pl[pos : pos + kl].decode()
+            pos += kl
+            vl, pos = decode_vlong(pl, pos)
+            v = pl[pos : pos + vl].decode()
+            if k == "tutorial_first":
+                state["tutorial_first"] = v
+            return 0, _make_common()
+        if cid == CMD_SET_VALUE_RESERVED:
+            cnt, pos = decode_vlong(pl, 0)
+            for _ in range(cnt):
+                kl, pos = decode_vlong(pl, pos)
+                k = pl[pos : pos + kl].decode()
+                pos += kl
+                vl, pos = decode_vlong(pl, pos)
+                v = pl[pos : pos + vl].decode()
+                pos += vl
+                if k == "tutorial_first":
+                    state["tutorial_first"] = v
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str("SESS_TUT")
+        if cid == CMD_GET_RESULT_STORY_BATTLE_PROTO:
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_EXECUTE_GASHA:
+            state["owned"].extend([191, 0, 6, 41, 23])
+            return 0, _make_common()
+        if cid == CMD_UPDATE_PARTY_INFO:
+            return 0, _make_common()
+        if cid == CMD_UPDATE_USER_NAME:
+            nl, pos = decode_vlong(pl, 0)
+            state["player_name"] = pl[pos : pos + nl].decode()
+            return 0, _make_common()
+        raise AssertionError(f"Unexpected cmd {cid:#x}")
+
+    tr = FakeTransport(handler)
+    api = HeadlessApiClient("fake", 34210, transport=tr)
+    res = complete_tutorial(api, player_name="TestHero", step_delay=0.0)
+    assert res["status"] == "completed"
+    assert state["tutorial_first"] == "18"
+    assert state["player_name"] == "TestHero"
+    assert "free_tutorial_summon" in res["steps"]
+
+    # Calling a second time is idempotent and does nothing
+    tr.calls.clear()
+    res2 = complete_tutorial(api, player_name="TestHero", step_delay=0.0)
+    assert res2["status"] == "already_complete"
+    assert all(c in (CMD_GET_ITEMS_PROTO, CMD_GET_HOME_INFO) for c, _ in tr.calls)
+
+
+# ------------------------------------------------------------------ Runner storyfarm tests
+
+
+def test_headless_storyfarm_handles_dialogue_normal_raidsync_and_stamina_stop(tmp_path: Path):
+    # Tiny synthetic story master (real 17-element tuple format from story_master_dump.json)
+    # 10010103 requires 30503703 (dialogue) which requires raid boss 30503702 via p1_id=5!
+    master = [
+        [10010101, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1111111, 7, -1, -1, 1],
+        [10010102, 0, 0, 6, -1, 0, 10010101, -1, -1, -1, -1, 0, 0, 0, -1, -1, 0],
+        [30503702, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, -1, 0],
+        [30503703, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 5, 30503702, 0],
+        [10010103, 1, 0, 6, -1, 0, 10010102, -1, -1, -1, -1, 0, 111, 3, 0, 30503703, 1],
+    ]
+    master_path = tmp_path / "story_master.json"
+    master_path.write_text(json.dumps(master), encoding="utf-8")
+
+    # Minimal valid gzipped mission upload template (copied from real repo template)
+    real_tpl = Path("data/api/templates/story_upload_template.gz")
+    assert real_tpl.exists()
+
+    raid_synced: list[int] = []
+    played: list[int] = []
+    claim_calls: list[tuple[int, int]] = []
+
+    def make_items_body() -> bytes:
+        proto = _pf_bytes(1, _pf_varint(1, 9000) + _pf_varint(2, 100))
+        gz = gzip.compress(proto)
+        return _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gz)
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(b""))
+        if cid == CMD_GET_ITEMS_PROTO:
+            return 0, make_items_body()
+        if cid == CMD_GET_MISSION_REWARD_BULK_PROTO:
+            bid, mt, _ = struct.unpack_from("<iiq", pl, 0)
+            claim_calls.append((bid, mt))
+            return 0, _make_common() + b"\x00" * 10
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(b""))
+        if cid == CMD_RECEIVE_PRESENT_BOX_PROTO:
+            return 0, _make_common()
+        if cid == CMD_UPDATE_RAID_STORY_STATUS_PROTO:
+            cnt, pos = decode_vlong(pl, 0)
+            ids = [struct.unpack_from("<i", pl, pos + 4 * i)[0] for i in range(cnt)]
+            raid_synced.extend(ids)
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            sid = struct.unpack_from("<i", pl, 0)[0]
+            if sid == 10010103:
+                return 30101, b""  # Stamina empty -> must stop cleanly with 0 CC spent!
+            played.append(sid)
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str(f"SESS_{sid}")
+        if cid == CMD_UPLOAD_MISSION_PROGRESS_PROTO:
+            return 0, _make_common()
+        if cid == CMD_GET_RESULT_STORY_BATTLE_PROTO:
+            return 0, _make_common(achieved=1) + b"\x00" * 32
+        raise AssertionError(f"Unexpected cmd {cid:#x}")
+
+    tr = FakeTransport(handler)
+    api = HeadlessApiClient("fake", 34210, transport=tr)
+    creds = AccountCredentials(name="unit1", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=api, story_master_path=master_path, upload_template_path=real_tpl)
+    summary = runner.farm_story(only_incomplete=False, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+
+    assert played == [10010101, 10010102, 30503703]
+    assert raid_synced == [30503702]
+    assert summary["status"] == "stamina_empty"
+    assert summary["stopped_at"] == 10010103
+    assert summary["cleared"] == 4
+    assert summary["raid_synced"] == 1
+    # Verify permanent mission types + Z Missions (bannerId=1,10,500) were swept and daily/temp (mt=3) was NOT
+    assert any(mt == 0 for _, mt in claim_calls)
+    assert any(bid == 1 and mt == 2 for bid, mt in claim_calls)
+    assert all(not (bid == -1 and mt == 2) for bid, mt in claim_calls)
+    assert all(mt != 3 for _, mt in claim_calls)
+
+
+def test_multipage_split_gzip_reassembly():
+    """Server slices one gzip stream across pages 1..lastPage; client must concatenate before gunzip."""
+    entry1 = _pf_bytes(1, _pf_varint(7, 10010101) + _pf_varint(8, 2))
+    entry2 = _pf_bytes(1, _pf_varint(7, 10010102) + _pf_varint(8, 2))
+    full_gz = gzip.compress(entry1 + entry2)
+    mid = len(full_gz) // 2
+    chunks = [full_gz[:mid], full_gz[mid:]]
+
+    def handler(cid: int, pl: bytes):
+        assert cid == CMD_GET_STORY_MODE_STATUS_PROTO
+        page = struct.unpack_from("<i", pl, 0)[0]
+        return 0, _make_common() + struct.pack("<iii", page, 4500, 2) + encode_bytes_list(chunks[page - 1])
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    res = api.get_story_mode_status()
+    assert set(res.keys()) == {10010101, 10010102}
+    assert res[10010101]["isClear"] is True
+    assert res[10010102]["isClear"] is True
+
+
+def test_candidate_parties_handles_shallot_exclusion_and_bel0():
+    creds = AccountCredentials(name="u", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=HeadlessApiClient("fake", 34210, transport=FakeTransport(lambda c, p: (0, b""))))
+    default_party = (0, [9000, 191, 0, 6, 41, 23], -1)
+    all_parties = {0: {"partyId": 0, "members": [9000, 191, 0, 6, 41, 23], "supports": [-1] * 6}}
+
+    # sorty1=10, sorty1Param1=9000 (e.g. 10060201): MUST exclude 9000 on first candidate
+    row_excl = {"storyId": 10060201, "battleType": 1, "bel": -1, "sorty1": 10, "sorty1Param1": 9000, "supEnable": 0}
+    cands = runner._candidate_parties(row_excl, default_party, all_parties, {})
+    assert cands[0][0] == "excl_3"
+    assert cands[0][2] == [191, 0, 6, -1, -1, -1]
+    assert 9000 not in cands[0][2]
+
+    # bel=0 (e.g. 10190705): fixed empty party WITH mission upload (needs_upload=True)
+    row_bel0 = {"storyId": 10190705, "battleType": 1, "bel": 0, "sorty1": -1, "sorty1Param1": -1, "supEnable": 1}
+    cands0 = runner._candidate_parties(row_bel0, default_party, all_parties, {})
+    assert cands0[0][0] == "bel0_fixed"
+    assert cands0[0][2] == [-1, -1, -1, -1, -1, -1]
+    assert cands0[0][4] is True
+
+
+def test_bnid_link_and_check_new_day_rpcs():
+    from frown.headless.auth import link_bnid_account
+    from frown.headless.protocol import CMD_HAS_BN_ID, CMD_REGISTER_BN_ID, CMD_UNREGISTER_BN_ID, ROM_REGION_WW
+
+    calls = []
+
+    def handler(cid: int, pl: bytes):
+        calls.append((cid, pl))
+        if cid == CMD_HAS_BN_ID:
+            return 0, _make_common() + bytes([1, 0])
+        if cid == CMD_REGISTER_BN_ID:
+            return 0, _make_common()
+        if cid == CMD_UNREGISTER_BN_ID:
+            return 0, _make_common()
+        if cid == CMD_GET_VERSION:
+            return 0, _make_common() + struct.pack("<iii", 581807, 582510, 34822)
+        if cid == CMD_CHECK_NEW_DAY:
+            assert struct.unpack_from("<iii", pl, 8) == (581807, 582510, 34822)
+            return 0, _make_common() + struct.pack("<Bii", 1, 14, 7)
+        raise AssertionError(f"Unexpected cmd {cid:#x}")
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    h = api.has_bnid("code_abc")
+    assert h["ok"] is True and h["hasRegister"] is True and h["hasSameAccount"] is False
+    assert calls[0][1][0] == ROM_REGION_WW
+
+    lnk = link_bnid_account(api, "https://dble.bn-ent.net/?code=oauth_xyz_99")
+    assert lnk["ok"] is True
+    assert calls[1][0] == CMD_REGISTER_BN_ID
+    assert b"oauth_xyz_99" in calls[1][1]
+
+    unlnk = api.unregister_bnid()
+    assert unlnk["ok"] is True
+
+    nd = api.check_new_day_info()
+    assert nd["ok"] is True
+    assert nd["newDay"] is True
+    assert nd["totalLoginCount"] == 14
+    assert nd["continuousLoginCount"] == 7
+
+
+def test_browser_auth_cdp_helpers_and_cli_parsing():
+    from frown.cli import build_parser, format_stage_label
+    from frown.headless.browser_auth import (
+        CAPY_CONSOLE_PREFIX,
+        _extract_bnid_code_from_url,
+        _extract_capy_from_cdp_event,
+        encode_ws_client_frame,
+    )
+
+    # RFC 6455 masked client frame
+    frame = encode_ws_client_frame("hi", mask_key=b"\x01\x02\x03\x04")
+    assert frame[0] == 0x81
+    assert frame[1] == (0x80 | 2)
+    assert frame[2:6] == b"\x01\x02\x03\x04"
+    assert bytes(b ^ m for b, m in zip(frame[6:], b"\x01\x02")) == b"hi"
+
+    # Capy console event extraction + `unity:<b64>` navigation/HTML extraction
+    ev = {
+        "method": "Runtime.consoleAPICalled",
+        "params": {"args": [{"type": "string", "value": CAPY_CONSOLE_PREFIX + "eyJzdGF0dXMiOjB9"}]},
+    }
+    assert _extract_capy_from_cdp_event(ev) == "eyJzdGF0dXMiOjB9"
+    nav_ev = {
+        "method": "Page.frameRequestedNavigation",
+        "params": {"url": "unity:eyJyZWdpb24iOiJFVSIsInN0YXR1cyI6MH0="},
+    }
+    assert _extract_capy_from_cdp_event(nav_ev) == "eyJyZWdpb24iOiJFVSIsInN0YXR1cyI6MH0="
+    assert _extract_capy_from_cdp_event({"method": "Page.loadEventFired"}) is None
+
+    # BNID redirect URL code extraction
+    assert _extract_bnid_code_from_url("https://dble.bn-ent.net/?code=BNID_777&state=1") == "BNID_777"
+    assert _extract_bnid_code_from_url("https://account.bandainamcoid.com/login.html") is None
+
+    # CLI parser & stage label formatting
+    ap = build_parser()
+    a1 = ap.parse_args(["-a", "demo", "story", "resume", "--speed", "turbo", "--parts", "1-3"])
+    assert a1.account == "demo" and a1.cmd == "story" and a1.scope == "resume" and a1.speed == "turbo"
+    a2 = ap.parse_args(["new", "fresh2", "--player-name", "Frown", "--farm"])
+    assert a2.cmd == "new" and a2.name == "fresh2" and a2.farm is True
+    a3 = ap.parse_args(["-a", "demo", "link", "--code", "abc"])
+    assert a3.cmd == "link" and a3.code == "abc"
+
+    assert format_stage_label(10060201, 6, "NORMAL") == "Part 6 Bk2 Ch1"
+    assert format_stage_label(10010101, 1, "HARD") == "Part 1 Bk1 Ch1 [HARD]"
+    assert format_stage_label(30503710, 19, "NORMAL") == "Brutal #10"
+
+
+def test_cli_defensive_guards_and_unlink(tmp_path):
+    import pytest
+    from frown.cli import FrownController, _format_error, _parse_parts, build_parser
+    from frown.headless.protocol import CodebookError
+
+    ctrl = FrownController(accounts_dir=tmp_path)
+
+    # Guard: logout when not logged into any account
+    with pytest.raises(ValueError, match="No account is currently selected"):
+        ctrl.do_logout()
+
+    # Guard: resolve_account when no accounts exist
+    with pytest.raises(ValueError, match="No accounts saved yet"):
+        ctrl.resolve_account()
+
+    # Guard: add rejects bad UUIDs
+    with pytest.raises(ValueError, match="Invalid guid"):
+        ctrl.do_add("acc1", "not-a-uuid", "22222222-2222-2222-2222-222222222222")
+
+    # Add a valid guest account & linked account
+    save_account(
+        AccountCredentials(
+            name="guest1",
+            guid="11111111-1111-1111-1111-111111111111",
+            key="22222222-2222-2222-2222-222222222222",
+            bnid_linked=False,
+            auth_source="guest",
+        ),
+        accounts_dir=tmp_path,
+    )
+    save_account(
+        AccountCredentials(
+            name="linked1",
+            guid="33333333-3333-3333-3333-333333333333",
+            key="44444444-4444-4444-4444-444444444444",
+            bnid_linked=True,
+            auth_source="bnid",
+        ),
+        accounts_dir=tmp_path,
+    )
+
+    # Guard: duplicate alias refused without --overwrite
+    with pytest.raises(ValueError, match="already exists"):
+        ctrl.do_new("guest1")
+    with pytest.raises(ValueError, match="already exists"):
+        ctrl.do_login("linked1")
+
+    # Guard: cannot combine --farm with --skip-tutorial
+    with pytest.raises(ValueError, match="Cannot combine"):
+        ctrl.do_new("brandnew", skip_tutorial=True, farm_after=True)
+
+    # Guard: link refuses if already linked; unlink refuses if not linked
+    with pytest.raises(ValueError, match="already linked"):
+        ctrl.do_link("linked1")
+    with pytest.raises(ValueError, match="not linked"):
+        ctrl.do_unlink("guest1", yes=True)
+
+    # Guard: use / logout roundtrip
+    ctrl.do_use("guest1", show_status=False)
+    assert ctrl.active_account == "guest1"
+    ctrl.do_logout()
+    assert ctrl.active_account is None
+    with pytest.raises(ValueError, match="does not exist"):
+        ctrl.do_use("ghost", show_status=False)
+
+    # Guard: parts & max-stages validation
+    assert _parse_parts("1-3,19") == {1, 2, 3, 19}
+    with pytest.raises(ValueError):
+        _parse_parts("5-2")
+    with pytest.raises(ValueError):
+        _parse_parts("0")
+    with pytest.raises(ValueError, match="--max-stages"):
+        ctrl.do_story("guest1", max_stages=0)
+
+    # Guard: delete removes local file and clears active_account
+    ctrl.active_account = "guest1"
+    ctrl.do_delete("guest1", yes=True)
+    assert ctrl.active_account is None
+    assert not (tmp_path / "guest1.json").exists()
+
+    # Parser covers unlink, logout, delete
+    ap = build_parser()
+    assert ap.parse_args(["unlink", "--yes", "--force"]).cmd == "unlink"
+    assert ap.parse_args(["logout"]).cmd == "logout"
+    assert ap.parse_args(["delete", "foo", "-y"]).cmd == "delete"
+
+    # Friendly error formatting
+    assert "already linked" in _format_error(CodebookError("err", status=6)).lower()
+    assert "out of energy" in _format_error(CodebookError("err", status=30101)).lower()
+
+
+def test_api_version_mismatch_and_daily_routine(tmp_path):
+    import pytest
+    from frown.cli import build_parser
+    from frown.headless.protocol import (
+        CMD_COMPLETE_DISPATCH_PROTO,
+        CMD_GET_DISPATCH_INFO,
+        CMD_GET_STAMP_REWARD,
+        CMD_GET_STAMP_STATUS,
+        CMD_GET_USER_ITEM_AND_POINT_PROTO,
+        CMD_LOGIN_REQUEST_LOGIN,
+        ApiVersionMismatchError,
+        LoginApiClient,
+        save_api_version,
+    )
+
+    # 1. LoginApiClient raises ApiVersionMismatchError on status=501
+    def login_handler(cid: int, pl: bytes):
+        assert cid == CMD_LOGIN_REQUEST_LOGIN
+        return 501, b""
+
+    lg = LoginApiClient(transport=FakeTransport(login_handler))
+    with pytest.raises(ApiVersionMismatchError) as ei:
+        lg.request_login(
+            "11111111-1111-1111-1111-111111111111",
+            "22222222-2222-2222-2222-222222222222",
+            api_version=276,
+        )
+    assert ei.value.tried_version == 276
+    assert ei.value.status == 501
+
+    vp = save_api_version(278, path=tmp_path / "version.json")
+    assert json.loads(vp.read_text(encoding="utf-8"))["api_version"] == 278
+
+    # 2. Full daily routine: CheckNewDay -> Stamp -> Adventures -> Claims -> Skip-farm (ticket floor)
+    calls = []
+    server_now = 1_797_900_000_000
+
+    def game_handler(cid: int, pl: bytes):
+        calls.append(cid)
+        if cid == CMD_GET_HOME_INFO:
+            return 0, _make_common() + encode_str("12345") + encode_str("Frown") + struct.pack(
+                "<qihhhqihh", 0, 150, 10, 10, 1200, 0, 50, 0, 10
+            )
+        if cid == CMD_GET_USER_ITEM_AND_POINT_PROTO:
+            pb = (
+                _pf_varint(1, 500000)
+                + _pf_bytes(2, _pf_varint(2, 12000))
+                + _pf_bytes(3, _pf_varint(1, 0) + _pf_varint(2, 100))
+                + _pf_bytes(4, _pf_varint(1, 8) + _pf_varint(2, 0) + _pf_varint(3, 2500))
+            )
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_ITEMS_PROTO:
+            pb = _pf_bytes(15, _pf_bytes(1, b"tutorial_first") + _pf_bytes(2, b"18"))
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_VERSION:
+            return 0, _make_common() + struct.pack("<iii", 581807, 582510, 34822)
+        if cid == CMD_CHECK_NEW_DAY:
+            return 0, _make_common() + struct.pack("<Bii", 1, 5, 5)
+        if cid == CMD_GET_STAMP_STATUS:
+            entry = struct.pack("<iiiBqqB", 100, 100, 3, 2, 1000, 2000, 1)
+            return 0, _make_common() + encode_vlong(1) + entry
+        if cid == CMD_GET_STAMP_REWARD:
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_DISPATCH_INFO:
+            # 1 ready slot (dlId=0, diId=5, arr <= _make_common().serverTime) + 1 idle slot (dlId=1)
+            slot0 = struct.pack("<hBBhhqhq", 0, 0, 2, -1, -1, 999, 5, 1_699_000_000_000) + encode_vlong(0) + struct.pack("<ih", -1, -1)
+            slot1 = struct.pack("<hBBhhqhq", 1, 0, 1, -1, -1, 0, -1, 0) + encode_vlong(0) + struct.pack("<ih", -1, -1)
+            return 0, _make_common() + encode_vlong(2) + slot0 + slot1 + encode_vlong(0) + struct.pack("<i", 30)
+        if cid == CMD_COMPLETE_DISPATCH_PROTO:
+            return 0, _make_common()
+        if cid in (CMD_GET_MISSION_REWARD_BULK_PROTO, CMD_GET_PRESENT_BOX_PROTO, CMD_RECEIVE_PRESENT_BOX_PROTO):
+            if cid == CMD_GET_PRESENT_BOX_PROTO:
+                return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str("SKIP_KEY_1")
+        if cid == CMD_GET_RESULT_STORY_BATTLE_PROTO:
+            return 0, _make_common() + b"\x00" * 16
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(game_handler))
+    creds = AccountCredentials(
+        name="daily1",
+        guid="11111111-1111-1111-1111-111111111111",
+        key="22222222-2222-2222-2222-222222222222",
+    )
+    runner = HeadlessRunner(creds, api=api, accounts_dir=tmp_path)
+    res = runner.run_daily(skip_stage=10010104, max_runs=2, ticket_floor=50, run_delay=0.0)
+
+    assert res["checkin"]["newDay"] is True
+    assert res["stamps"]["claimed"] == 1
+    assert res["adventures"]["ready"] == 1 and res["adventures"]["completed"] == 1
+    assert res["skipFarm"]["runs"] == 2
+    assert CMD_COMPLETE_DISPATCH_PROTO in calls
+    assert CMD_GET_STAMP_REWARD in calls
+
+    ap = build_parser()
+    a_d = ap.parse_args(["daily", "--skip-stage", "10010104", "--max-runs", "3", "--ticket-floor", "100"])
+    assert a_d.cmd == "daily" and a_d.skip_stage == 10010104 and a_d.max_runs == 3
+    a_cv = ap.parse_args(["check-version", "--save"])
+    assert a_cv.cmd == "check-version" and a_cv.save is True
+    a_sv = ap.parse_args(["set-version", "278"])
+    assert a_sv.cmd == "set-version" and a_sv.version == 278
+
+
+def test_prefs_store_and_tui_navigation(tmp_path):
+    from io import StringIO
+    from rich.console import Console
+    from frown.prefs import FrownPrefs, load_prefs, save_prefs
+    from frown.tui import FrownTUI, MenuItem, _move_cursor, build_card
+
+    # 1. Preferences roundtrip & list_accounts skips prefs.json
+    p = FrownPrefs(active_account="main1", speed="turbo", auto_claim=False, skip_runs=3, ticket_floor=100)
+    save_prefs(p, accounts_dir=tmp_path)
+    loaded = load_prefs(accounts_dir=tmp_path)
+    assert loaded.active_account == "main1"
+    assert loaded.speed == "turbo"
+    assert loaded.auto_claim is False
+    assert loaded.skip_runs == 3
+    assert loaded.ticket_floor == 100
+    assert list_accounts(accounts_dir=tmp_path) == []
+
+    # 2. Cursor skips dividers and disabled items cleanly
+    items = [
+        MenuItem("Story", value="story"),
+        MenuItem("", divider=True),
+        MenuItem("Events", hint="Coming soon", value="events", disabled=True),
+        MenuItem("Exit", value="exit"),
+    ]
+    assert _move_cursor(items, 0, 1) == 3
+    assert _move_cursor(items, 3, -1) == 0
+
+    # 3. First-time user (0 accounts) opens Setup -> Help -> Back -> Exit cleanly
+    keys_first = iter(["down", "down", "down", "enter", "esc", "esc"])
+    buf1 = StringIO()
+    con1 = Console(file=buf1, width=80, force_terminal=False)
+    app1 = FrownTUI(accounts_dir=tmp_path, console=con1, key_reader=lambda: next(keys_first))
+    assert app1.run() == 0
+
+    # 4. Returning user (1 account) opens Main -> Settings -> cycle speed -> auto-claim toggle -> Back -> Exit
+    save_account(
+        AccountCredentials(
+            name="hero1",
+            guid="11111111-1111-1111-1111-111111111111",
+            key="22222222-2222-2222-2222-222222222222",
+            player_name="Frown",
+            player_id="6651928137",
+            bnid_linked=True,
+            auth_source="bnid",
+        ),
+        accounts_dir=tmp_path,
+    )
+    # Main: cursor 0=Start, 1=Accounts, 2=Settings -> enter -> speed (enter) -> down -> auto_claim (enter) -> esc -> esc
+    keys_ret = iter(["down", "down", "enter", "enter", "down", "enter", "esc", "esc"])
+    buf2 = StringIO()
+    con2 = Console(file=buf2, width=80, force_terminal=False)
+    app2 = FrownTUI(accounts_dir=tmp_path, console=con2, key_reader=lambda: next(keys_ret))
+    assert app2.run() == 0
+
+    # Preferences persisted to disk!
+    reloaded = load_prefs(accounts_dir=tmp_path)
+    assert reloaded.active_account == "hero1"
+    assert reloaded.speed == "safe"  # cycled from turbo -> safe
+    assert reloaded.auto_claim is True  # toggled from False -> True
+
+    # 5. Card render smoke check
+    card = build_card(title="FROWN", subtitle="Test", badge=("READY", "success"), items=items, cursor=0)
+    out_buf = StringIO()
+    Console(file=out_buf, width=80).print(card)
+    rendered = out_buf.getvalue()
+    assert "FROWN" in rendered and "READY" in rendered and "Story" in rendered
+
+
+def test_per_account_lock_prevents_same_account_collision(tmp_path):
+    import os
+    import pytest
+    from frown.headless.auth import AccountBusyError, account_lock
+
+    # Reclaiming stale lock from a dead PID succeeds cleanly
+    lock_dir = tmp_path / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    (lock_dir / "multi1.lock").write_text("99999999", encoding="utf-8")
+
+    with account_lock("multi1", accounts_dir=tmp_path) as lf:
+        assert lf.exists()
+        assert lf.read_text(encoding="utf-8") == str(os.getpid())
+        # Two different accounts lock concurrently with zero collision!
+        with account_lock("multi2", accounts_dir=tmp_path) as lf2:
+            assert lf2.exists()
+    assert not lf.exists()
+
+    # Active lock owned by another live PID raises AccountBusyError
+    # Simulate another live PID by writing parent PID (which is alive and != current PID)
+    ppid = os.getppid()
+    if ppid and ppid != os.getpid():
+        (lock_dir / "multi1.lock").write_text(str(ppid), encoding="utf-8")
+        with pytest.raises(AccountBusyError, match="already running"):
+            with account_lock("multi1", accounts_dir=tmp_path):
+                pass
+
+
+def test_event_discovery_story_prereqs_and_farm_events(tmp_path):
+    from frown.cli import _format_error, build_parser
+    from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CodebookError
+
+    assert "already linked" in _format_error(CodebookError("err", status=701)).lower()
+
+    # Fake master with:
+    # - 800211: requires Main Story 10010707 (NOT cleared -> MUST be locked_by_story!)
+    # - 580001010: requires Main Story 10010206 (cleared -> unlocked!)
+    # - 580002010: requires Event 580001010 (chained -> MUST run AFTER 580001010!)
+    # - 31100101, 31100102: restricted group returning 15006 -> skips entire group cleanly!
+    master_rows = [
+        [800211, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, 0, 10010707, 1],
+        [580001010, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 10010206, 0],
+        [580002010, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 580001010, 0],
+        [31100101, 1, 0, 6, -1, -1, -1, 4, 60127, -1, -1, 0, 11, 2, -1, -1, 3],
+        [31100102, 1, 0, 6, -1, 0, 31100101, 4, 60127, -1, -1, 0, 11, 2, 0, 31100101, 3],
+        [31100201, 1, 0, 6, -1, -1, -1, 4, 60128, -1, -1, 0, 11, 2, -1, -1, 3],
+        [31560502, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, -1, -1, 1],
+    ]
+    master_path = tmp_path / "story_master_dump.json"
+    master_path.write_text(json.dumps(master_rows), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    played = []
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_INFO_PROTO:
+            # Return 800211, 58000201 (out of order!), 58000101, 31100101, 31100102
+            pb = b"".join(
+                _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, lid) + _pf_varint(3, 0) + _pf_varint(4, 0))
+                for lid in (800211, 58000201, 58000101, 31100101, 31100102, 31100201, 31560502)
+            )
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            # Only Main Story 10010206 is cleared (10010707 is NOT cleared!)
+            pb = _pf_bytes(1, _pf_varint(7, 10010206) + _pf_varint(8, 2))
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_ITEMS_PROTO:
+            party = _pf_varint(1, 0) + _pf_varint(3, 9000) + _pf_varint(3, 0)
+            pb = _pf_bytes(21, party)
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_PLAY_STORY_BATTLE:
+            sid = struct.unpack_from("<i", pl, 0)[0]
+            played.append(sid)
+            if sid == 31100101:
+                return 15006, b""
+            if sid == 31100201:
+                return 15008, b""
+            if sid == 31560502:
+                return 15020, b""
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str(f"EV_{sid}")
+        if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO, CMD_GET_MISSION_REWARD_BULK_PROTO):
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    creds = AccountCredentials(name="ev1", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=api, story_master_path=master_path, upload_template_path=real_tpl, accounts_dir=tmp_path)
+
+    disc = runner.discover_live_events(only_incomplete=True)
+    # 800211 must be locked behind Main Story 10010707
+    assert [x["storyId"] for x in disc["lockedByStory"]] == [800211]
+    # 580001010 MUST come before 580002010 in topological order
+    playable_ids = [x["storyId"] for x in disc["playable"]]
+    assert playable_ids.index(580001010) < playable_ids.index(580002010)
+    assert 800211 not in playable_ids
+
+    res = runner.farm_events(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+    assert res["cleared"] == 2  # 580001010 + 580002010
+    assert res["skipped_restricted"] == 4  # 31100101+02 (15006), 31100201 (15008), 31560502 (15020)
+    assert res["locked_by_story_count"] == 1
+    assert res["failed"] == []
+    assert 800211 not in played
+    assert 31100102 not in played  # never even sent Play for stage 2 of restricted group!
+
+    ap = build_parser()
+    a = ap.parse_args(["events", "list", "--zero-en"])
+    assert a.cmd == "events" and a.action == "list" and a.zero_en is True
+
+
+def test_event_master_join_and_roster_aware_staging(tmp_path):
+    from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CMD_UPDATE_PARTY_INFO
+
+    # Synthetic story_master:
+    # - 30220000 (normal) + 31220000 (hard, requires 30220000): mapped via story_event_group.id_ = 90171 (Original Series)
+    # - 31100301: requires char 183 (NOT owned -> skip with 0 Play calls!)
+    # - 31100303: same group, requires char 191 (OWNED in box, NOT in Party 1 -> auto-stages Party 7 & CLEARS!)
+    # - 30502005: requires tag 50010 AND tag 50044 (account owns char 0 with 50010 and char 87 with 50044 -> stages & CLEARS!)
+    master_rows = [
+        [30220000, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, -1, 1],
+        [31220000, 1, 1, 6, -1, 0, 30220000, -1, -1, -1, -1, 0, 0, 0, -1, -1, 1],
+        [31100301, 1, 0, 6, -1, -1, -1, 5, 183, -1, -1, 0, 0, 0, -1, -1, 1],
+        [31100303, 1, 0, 6, -1, -1, -1, 5, 191, -1, -1, 0, 0, 0, -1, -1, 1],
+        [30502005, 1, 0, 6, -1, -1, -1, 3, 50010, 3, 50044, 0, 0, 0, -1, -1, 1],
+    ]
+    event_master = {
+        "story_event": [[22000, 1, 20, 22000], [101003, 3, 24, 101003], [50020, 3, 20, 50020]],
+        "story_event_group": [
+            [90171, 22000, 1, 30220000, 31220000, -1, -1],
+            [31100301, 101003, 1, 31100301, -1, -1, -1],
+            [31100303, 101003, 3, 31100303, -1, -1, -1],
+            [502005, 50020, 5, 30502005, -1, -1, -1],
+        ],
+    }
+    char_tags = {
+        "9000": {"r": 1, "a": 6, "g": 0, "ll": 0, "ev": 0, "e": [50000]},
+        "0": {"r": 2, "a": 4, "g": 10, "ll": 0, "ev": 0, "e": [50010]},
+        "87": {"r": 3, "a": 1, "g": 20, "ll": 0, "ev": 0, "e": [50044]},
+        "191": {"r": 3, "a": 0, "g": 30, "ll": 0, "ev": 0, "e": [50010]},
+    }
+    master_p = tmp_path / "sm.json"
+    ev_p = tmp_path / "em.json"
+    ct_p = tmp_path / "ct.json"
+    master_p.write_text(json.dumps(master_rows), encoding="utf-8")
+    ev_p.write_text(json.dumps(event_master), encoding="utf-8")
+    ct_p.write_text(json.dumps(char_tags), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    played = []
+    staged_calls = []
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_INFO_PROTO:
+            pb = b"".join(
+                _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, lid) + _pf_varint(3, 0) + _pf_varint(4, 0))
+                for lid in (90171, 31100301, 31100303, 502005)
+            )
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_ITEMS_PROTO:
+            # Party 0 only has [9000, 0], Party 6 is spare; ownedChars has [9000, 0, 87, 191] (NO 183!)
+            p0 = _pf_varint(1, 0) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1)) + _pf_bytes(3, _pf_varint(1, 0) + _pf_varint(2, 2))
+            p6 = _pf_varint(1, 6) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+            parties = _pf_varint(1, 0) + _pf_bytes(2, p0) + _pf_bytes(2, p6)
+            chars = b"".join(_pf_bytes(1, _pf_varint(1, c) + _pf_varint(2, 100)) for c in (9000, 0, 87, 191))
+            pb = chars + _pf_bytes(21, parties)
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_UPDATE_PARTY_INFO:
+            staged_calls.append(pl)
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            sid = struct.unpack_from("<i", pl, 0)[0]
+            played.append(sid)
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str(f"EV_{sid}")
+        if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO, CMD_GET_MISSION_REWARD_BULK_PROTO):
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    creds = AccountCredentials(name="ev2", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(
+        creds,
+        api=api,
+        story_master_path=master_p,
+        event_master_path=ev_p,
+        char_tags_path=ct_p,
+        upload_template_path=real_tpl,
+        accounts_dir=tmp_path,
+    )
+
+    disc = runner.discover_live_events(only_incomplete=True)
+    p_ids = [x["storyId"] for x in disc["playable"]]
+    assert p_ids.index(30220000) < p_ids.index(31220000)  # Normal before Hard via seg.id_ = 90171!
+    assert any(g["label"] == "Original Series (22000)" for g in disc["groups"])
+
+    res = runner.farm_events(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+    assert res["cleared"] == 4  # 30220000, 31220000, 31100303 (staged 191!), 30502005 (staged 0+87!)
+    assert res["skipped_restricted"] == 1  # ONLY 31100301 (missing char 183)
+    assert 31100301 not in played  # 0 wasted Play calls for missing char!
+    assert 31100303 in played and 30502005 in played
+    assert len(staged_calls) >= 2  # auto-staged spare Party 7 for 191 and 0+87!
+    assert res["failed"] == []
+
+
+def test_guest_ally_15017_solo_fallback_and_32753_auto_refresh(tmp_path):
+    from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CMD_UPDATE_PARTY_INFO
+
+    # 1. GetHomeInfo auto-recovers from status=32753 by calling CheckNewDay + GetVersion once
+    home_calls = {"n": 0, "checked": 0}
+
+    def h_32753(cid: int, pl: bytes):
+        if cid == CMD_GET_HOME_INFO:
+            home_calls["n"] += 1
+            if home_calls["n"] == 1:
+                return 32753, b""
+            return 0, _make_common() + encode_str("999") + encode_str("Hero") + struct.pack(
+                "<qihhhqihh", 0, 155, 10, 10, 1200, 0, 1592, 0, 10
+            )
+        if cid == CMD_GET_VERSION:
+            return 0, _make_common() + struct.pack("<iii", 581807, 582510, 34822)
+        if cid == CMD_CHECK_NEW_DAY:
+            home_calls["checked"] += 1
+            return 0, _make_common() + struct.pack("<Bii", 1, 2, 1)
+        return 0, _make_common()
+
+    api_h = HeadlessApiClient("fake", 34210, transport=FakeTransport(h_32753))
+    info = api_h.get_home_info()
+    assert home_calls["checked"] == 1
+    assert info["zlv"] == 155 and info["subtank"] == 1592
+
+    # 2. bel=2 stage with guest ally (like 30294003): 2-fighter deploy returns 15017 -> solo [191] succeeds!
+    master_rows = [[30294003, 1, 0, 6, 2, -1, -1, 5, 191, -1, -1, 0, 0, 0, -1, -1, 1]]
+    master_p = tmp_path / "sm.json"
+    ev_p = tmp_path / "em.json"
+    ct_p = tmp_path / "ct.json"
+    master_p.write_text(json.dumps(master_rows), encoding="utf-8")
+    ev_p.write_text(json.dumps({"story_event": [[29400, 3, 24, 29400]], "story_event_group": [[30294003, 29400, 3, 30294003, -1, -1, -1]]}), encoding="utf-8")
+    ct_p.write_text(json.dumps({"9000": {"r": 1, "a": 6, "g": 0, "ll": 0, "ev": 0, "e": []}, "191": {"r": 3, "a": 0, "g": 30, "ll": 1, "ev": 0, "e": []}}), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    attempts = []
+
+    def h_ev(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_INFO_PROTO:
+            pb = _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, 30294003) + _pf_varint(3, 0) + _pf_varint(4, 0))
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_ITEMS_PROTO:
+            p0 = _pf_varint(1, 0) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+            p6 = _pf_varint(1, 6) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+            parties = _pf_varint(1, 0) + _pf_bytes(2, p0) + _pf_bytes(2, p6)
+            chars = b"".join(_pf_bytes(1, _pf_varint(1, c) + _pf_varint(2, 100)) for c in (9000, 191))
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(chars + _pf_bytes(21, parties)))
+        if cid == CMD_UPDATE_PARTY_INFO:
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            # payload: storyId(i), partyId(B), 6*i members...
+            m_list = list(struct.unpack_from("<6i", pl, 5))
+            attempts.append(m_list)
+            active = [m for m in m_list if m >= 0]
+            if len(active) > 1:
+                return 15017, b""
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str("EV_SOLO")
+        if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO, CMD_GET_MISSION_REWARD_BULK_PROTO):
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api_ev = HeadlessApiClient("fake", 34210, transport=FakeTransport(h_ev))
+    creds = AccountCredentials(name="ev3", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=api_ev, story_master_path=master_p, event_master_path=ev_p, char_tags_path=ct_p, upload_template_path=real_tpl, accounts_dir=tmp_path)
+    res = runner.farm_events(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+    assert res["cleared"] == 1
+    assert res["failed"] == []
+    assert attempts[0][:2] == [191, 9000] and attempts[1][:2] == [191, -1]
+
+
+def test_bnid_rom_region_zero_and_transfer_preview():
+    from frown.headless.protocol import (
+        CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+        ROM_REGION_WW,
+        ROM_TYPE_WW,
+        SNS_BNID,
+        LoginApiClient,
+    )
+
+    assert ROM_TYPE_WW == 2
+    assert ROM_REGION_WW == 0  # ClientRequest.kLoginAPISnsIdLoginRomRegion = 0
+
+    seen = []
+
+    def login_handler(cid: int, pl: bytes):
+        seen.append((cid, pl))
+        assert cid == CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS
+        assert pl[0] == 0  # romRegion=0 (WW)
+        assert pl[1] == SNS_BNID
+        body = encode_str("EU") + encode_str("9999999999") + encode_str("player1") + struct.pack("<q", 0)
+        return 0, body
+
+    login = LoginApiClient(transport=FakeTransport(login_handler))
+    info = login.request_user_info_with_sns(SNS_BNID, "oauth_code_123")
+    assert info["region"] == "EU"
+    assert info["playerId"] == "9999999999"
+    assert info["playerName"] == "player1"
+    assert len(seen) == 1
+
+
+def test_master_sync_cdn_decode_and_incremental_update(tmp_path):
+    import zlib
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    from frown.headless.master_sync import (
+        _AES_IV,
+        _AES_KEY,
+        build_master_url,
+        master_dir_hash,
+        master_file_hash,
+        sync_masters_from_cdn,
+    )
+
+    # Live-verified CDN hash parity (master=583654)
+    assert master_dir_hash(583654) == "c420b9237f36ae3474cb9e43efc533a90497b422"
+    assert master_file_hash("story_event_group") == "d6d7f66b90aee4ab3855555598a4fb8d"
+    assert build_master_url(583654, "StoryGroup").endswith(
+        "/c420b9237f36ae3474cb9e43efc533a90497b422/m/" + master_file_hash("StoryGroup")
+    )
+
+    def _enc_group(obj: dict) -> bytes:
+        gz = gzip.compress(json.dumps(obj).encode("utf-8"))
+        pad = 16 - (len(gz) % 16)
+        padded = gz + bytes([pad]) * pad
+        enc = Cipher(algorithms.AES(_AES_KEY), modes.CBC(_AES_IV)).encryptor()
+        return enc.update(padded) + enc.finalize()
+
+    def _enc_manifest(obj: dict) -> bytes:
+        raw = json.dumps(obj).encode("utf-8")
+        return zlib.compress(bytes(b ^ 0xFF for b in raw))
+
+    manifest_blob = _enc_manifest(
+        {
+            "data_": {
+                "masterversion_": {"version_": 583654},
+                "storygroup_": {"version_": 583654},
+                "charactergroup_": {"version_": 583464},
+                "missiongroup_": {"version_": 583654},
+            }
+        }
+    )
+    sg_blob = _enc_group(
+        {
+            "data_": {
+                "story_challenge_master_": {
+                    "data_": [
+                        {
+                            "challenge_master_id_": 30000101,
+                            "challenge1_id_": 1,
+                            "challenge2_id_": 2,
+                            "challenge3_id_": -1,
+                            "challenge4_id_": -1,
+                            "challenge5_id_": -1,
+                            "challenge6_id_": -1,
+                            "challenge7_id_": -1,
+                        }
+                    ]
+                },
+                "story_master_": {
+                    "data_": [
+                        {
+                            "story_master_id_": 30000101,
+                            "battle_type_": 1,
+                            "difficulty_type_": 0,
+                            "party_entry_person_limit_": 6,
+                            "battle_entry_person_limit_": -1,
+                            "story_unlock_id_": -1,
+                            "story_unlock_param1_": -1,
+                            "story_sorty1_id_": -1,
+                            "story_sorty1_param1_": -1,
+                            "story_sorty2_id_": -1,
+                            "story_sorty2_param1_": -1,
+                            "support_ability_use_enable_": 0,
+                            "story_challenge_master_id_": 30000101,
+                            "story_playable1_id_": -1,
+                            "story_playable1_param1_": -1,
+                            "consumption_stamina_": 1,
+                        }
+                    ]
+                },
+                "story_event_": {
+                    "data_": [
+                        {
+                            "story_event_id_": 1,
+                            "story_event_group_id_": 1,
+                            "story_event_tab_group_id_": 1,
+                            "story_event_mode_id_": 20,
+                        }
+                    ]
+                },
+                "story_event_group_": {
+                    "data_": [
+                        {
+                            "id_": 0,
+                            "story_event_group_id_": 1,
+                            "story_event_episode_id_": 1,
+                            "story_event_story_master_normal_id_": 30000101,
+                            "story_event_story_master_hard_id_": -1,
+                            "story_event_story_master_scream_id_": -1,
+                            "story_event_story_master_despair_id_": -1,
+                        }
+                    ]
+                },
+            }
+        }
+    )
+    cg_blob = _enc_group(
+        {
+            "data_": {
+                "character_property_master_": {
+                    "data_": [
+                        {
+                            "character_id_": 9000,
+                            "character_rarity_": 1,
+                            "character_attribute_id_": 6,
+                            "character_group_id_": 0,
+                            "legends_limited_flag_": 0,
+                            "event_character_flag_": 0,
+                        }
+                    ]
+                },
+                "character_element_correlation_master_": {
+                    "data_": [
+                        {"character_id_": 9000, "element_id_": 10000},
+                        {"character_id_": 9000, "element_id_": 1},
+                    ]
+                },
+            }
+        }
+    )
+
+    mg_blob = _enc_group(
+        {
+            "data_": {
+                "mission_set_master_": {
+                    "data_": [
+                        {
+                            "mission_set_id_": 1,
+                            "mission_type_": 2,
+                            "release_flag_": 1,
+                            "mission_unlock_id_": -1,
+                            "mission_end_date_": "2100/1/1  0:00:00",
+                        },
+                        {
+                            "mission_set_id_": 500,
+                            "mission_type_": 2,
+                            "release_flag_": 1,
+                            "mission_unlock_id_": -1,
+                            "mission_end_date_": "2100/1/1  0:00:00",
+                        },
+                        {
+                            "mission_set_id_": 3201,
+                            "mission_type_": 2,
+                            "release_flag_": 1,
+                            "mission_unlock_id_": -1,
+                            "mission_end_date_": "2100/1/1  0:00:00",
+                        },
+                    ]
+                },
+                "mission_master_": {
+                    "data_": [
+                        {"mission_set_id_": 1, "banner_id_": 1},
+                        {"mission_set_id_": 500, "banner_id_": 500},
+                        {"mission_set_id_": 3201, "banner_id_": 22000},
+                    ]
+                },
+            }
+        }
+    )
+
+    urls_by_hash = {
+        master_file_hash("OriginalMasterVersion"): manifest_blob,
+        master_file_hash("StoryGroup"): sg_blob,
+        master_file_hash("CharacterGroup"): cg_blob,
+        master_file_hash("MissionGroup"): mg_blob,
+    }
+    fetched = []
+
+    def fake_fetch(url: str) -> bytes:
+        fetched.append(url)
+        fh = url.rsplit("/", 1)[-1]
+        return urls_by_hash[fh]
+
+    # 1. Cold sync downloads manifest + StoryGroup + CharacterGroup + MissionGroup
+    r1 = sync_masters_from_cdn(583654, data_dir=tmp_path, fetcher=fake_fetch)
+    assert r1["ok"] is True and r1["updated"] is True
+    assert r1["updatedGroups"] == ["StoryGroup", "CharacterGroup", "MissionGroup"]
+    assert len(fetched) == 4
+
+    sm = json.loads((tmp_path / "story_master_dump.json").read_text(encoding="utf-8"))
+    assert sm == [[30000101, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 11, 2, -1, -1, 1]]
+    em = json.loads((tmp_path / "event_master_dump.json").read_text(encoding="utf-8"))
+    assert em == {"story_event": [[1, 1, 20, 1]], "story_event_group": [[0, 1, 1, 30000101, -1, -1, -1]]}
+    ct = json.loads((tmp_path / "character_tags_dump.json").read_text(encoding="utf-8"))
+    assert ct == {"9000": {"r": 1, "a": 6, "g": 0, "ll": 0, "ev": 0, "e": [1, 10000]}}
+    pb = json.loads((tmp_path / "permanent_event_banners.json").read_text(encoding="utf-8"))
+    assert pb["banner_ids"] == [1, 500, 22000]
+
+    # 2. Same master_version -> 0 HTTP requests (instant no-op)
+    r2 = sync_masters_from_cdn(583654, data_dir=tmp_path, fetcher=fake_fetch)
+    assert r2["ok"] is True and r2["updated"] is False
+    assert len(fetched) == 4
+
+    # 3. Minor server bump (583655) where group versions unchanged -> only manifest fetched!
+    r3 = sync_masters_from_cdn(583655, data_dir=tmp_path, fetcher=fake_fetch)
+    assert r3["ok"] is True and r3["updated"] is False
+    assert len(fetched) == 5
+
+
+def test_decode_present_ids_raw_and_gzip_protobuf():
+    from frown.headless.codec import compute_challenge_mask, decode_present_ids
+
+    # Build a real GetPresentBoxMessage protobuf (repeated f1 -> entry{f1=presentBoxId})
+    raw = _pf_bytes(1, _pf_varint(1, 9000111)) + _pf_bytes(1, _pf_varint(1, 9000222))
+    assert decode_present_ids(raw) == [9000111, 9000222]
+    assert decode_present_ids(gzip.compress(raw)) == [9000111, 9000222]
+    assert decode_present_ids(b"") == []
+    assert compute_challenge_mask([1, 3, 13, -1, -1, -1, -1]) == 111
+    assert compute_challenge_mask([1, 2, 3, 4, 5, 6, 7]) == 1111111

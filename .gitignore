@@ -1,0 +1,28 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.venv/
+venv/
+.env
+
+# Private account saves & runtime locks (NEVER commit)
+accounts/
+
+# Auto-synced master data & local logs (downloaded automatically on first run)
+data/api/*.json
+logs/
+
+# Local binaries, game packages, & internal research tooling
+*.xapk
+*.apk
+*.ipa
+tools/
+docs/
+.agents/
+re/
+config/

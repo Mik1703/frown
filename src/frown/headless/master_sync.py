@@ -1,0 +1,350 @@
+"""Pure-Python automatic Master Data sync from Bandai's official HTTPS CDN.
+
+Zero emulator, zero Frida, zero manual dumps required whenever DBL adds new
+events, story chapters, or characters on weekly updates.
+
+Protocol (live-verified from IL2CPP NetworkConfig.GetDirectoryName,
+MasterDataLoader.CreateMasterURL, and LocalSave):
+  - Folder hash:  sha1(struct.pack("<I", master_version) + b"master").hexdigest()
+  - File hash:    md5(group_name.encode("utf-8")).hexdigest()
+  - CDN URL:      https://nah3ohdioj7ye3sh.dblgnds.channel.or.jp/clientdata/<folder>/m/<file>
+  - OriginalMasterVersion: zlib.decompress(raw) then byte ^ 0xFF -> UTF-8 JSON
+  - Master groups (StoryGroup, CharacterGroup):
+      AES-256-CBC (LocalSave.aesKey / aesIv) -> PKCS7 unpad -> gzip.decompress -> UTF-8 JSON
+"""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import struct
+import time
+import urllib.request
+import zlib
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DATA_DIR = REPO_ROOT / "data" / "api"
+
+MASTER_CDN_BASE = "https://nah3ohdioj7ye3sh.dblgnds.channel.or.jp/clientdata"
+_AES_KEY = b"5JL!tnhYHGJP5P&i9USf!m9C7@RtK6|7"
+_AES_IV = b"p79A(|J=hp7R%YLW"
+_USER_AGENT = "UnityPlayer/2022.3"
+
+
+class MasterSyncError(RuntimeError):
+    """Raised when downloading or decoding Bandai master data fails."""
+
+
+def master_dir_hash(master_version: int) -> str:
+    """Compute NetworkConfig.GetDirectoryName(master_version, 'master')."""
+    return hashlib.sha1(struct.pack("<I", int(master_version)) + b"master").hexdigest()
+
+
+def master_file_hash(group_name: str) -> str:
+    """Compute LocalSave.GetHash(group_name) (lowercase hex MD5)."""
+    return hashlib.md5(group_name.encode("utf-8")).hexdigest()
+
+
+def build_master_url(master_version: int, group_name: str) -> str:
+    """Build Bandai's official HTTPS CDN URL for a master group binary."""
+    return f"{MASTER_CDN_BASE}/{master_dir_hash(master_version)}/m/{master_file_hash(group_name)}"
+
+
+def decode_master_version_manifest(raw: bytes) -> dict[str, Any]:
+    """Decode `OriginalMasterVersion` (zlib-compressed, bitwise-NOT UTF-8 JSON)."""
+    decompressed = zlib.decompress(raw)
+    decoded = bytes(b ^ 0xFF for b in decompressed)
+    obj = json.loads(decoded.decode("utf-8"))
+    return obj.get("data_", obj)
+
+
+def decode_master_group(raw: bytes) -> dict[str, Any]:
+    """Decode a LocalSave master group (`StoryGroup`, `CharacterGroup`, etc.)."""
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError as exc:
+        raise MasterSyncError(
+            "Missing optional `cryptography` package required for auto master sync. "
+            "Install with: pip install cryptography"
+        ) from exc
+
+    if not raw or len(raw) % 16 != 0:
+        raise MasterSyncError(f"Unexpected master group ciphertext length: {len(raw)}")
+
+    decryptor = Cipher(algorithms.AES(_AES_KEY), modes.CBC(_AES_IV)).decryptor()
+    pt = decryptor.update(raw) + decryptor.finalize()
+    pad = pt[-1]
+    if 1 <= pad <= 16 and pt.endswith(bytes([pad]) * pad):
+        pt = pt[:-pad]
+    obj = json.loads(gzip.decompress(pt).decode("utf-8"))
+    return obj.get("data_", obj)
+
+
+def _http_get(url: str, *, timeout: float = 25.0) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _atomic_write_json(path: Path, payload: Any, *, compact: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{time.time_ns()}.tmp")
+    text = (
+        json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        if compact
+        else json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    )
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def extract_story_master_rows(story_group: dict[str, Any]) -> list[list[int]]:
+    """Build compact 17-column `story_master_dump.json` rows (exact parity with IL2CPP dump)."""
+    scm: dict[int, tuple[int, int]] = {}
+    for r in (story_group.get("story_challenge_master_") or {}).get("data_") or []:
+        cid = int(r.get("challenge_master_id_", -1))
+        mask = 0
+        cnt = 0
+        p10 = 1
+        for i in range(1, 8):
+            if int(r.get(f"challenge{i}_id_", -1)) > 0:
+                mask += p10
+                cnt += 1
+            p10 *= 10
+        scm[cid] = (mask, cnt)
+
+    rows: list[list[int]] = []
+    for r in (story_group.get("story_master_") or {}).get("data_") or []:
+        cid = int(r.get("story_challenge_master_id_", -1))
+        mask, cnt = scm.get(cid, (0, 0))
+        rows.append(
+            [
+                int(r["story_master_id_"]),
+                int(r["battle_type_"]),
+                int(r["difficulty_type_"]),
+                int(r["party_entry_person_limit_"]),
+                int(r["battle_entry_person_limit_"]),
+                int(r["story_unlock_id_"]),
+                int(r["story_unlock_param1_"]),
+                int(r["story_sorty1_id_"]),
+                int(r["story_sorty1_param1_"]),
+                int(r["story_sorty2_id_"]),
+                int(r["story_sorty2_param1_"]),
+                int(r["support_ability_use_enable_"]),
+                mask,
+                cnt,
+                int(r["story_playable1_id_"]),
+                int(r["story_playable1_param1_"]),
+                int(r["consumption_stamina_"]),
+            ]
+        )
+    return rows
+
+
+def extract_event_master_tables(story_group: dict[str, Any]) -> dict[str, list[list[int]]]:
+    """Build compact `event_master_dump.json` (`story_event` + `story_event_group`)."""
+    story_event = [
+        [
+            int(r["story_event_group_id_"]),
+            int(r["story_event_tab_group_id_"]),
+            int(r["story_event_mode_id_"]),
+            int(r["story_event_id_"]),
+        ]
+        for r in (story_group.get("story_event_") or {}).get("data_") or []
+    ]
+    story_event_group = [
+        [
+            int(r["id_"]),
+            int(r["story_event_group_id_"]),
+            int(r["story_event_episode_id_"]),
+            int(r["story_event_story_master_normal_id_"]),
+            int(r["story_event_story_master_hard_id_"]),
+            int(r["story_event_story_master_scream_id_"]),
+            int(r["story_event_story_master_despair_id_"]),
+        ]
+        for r in (story_group.get("story_event_group_") or {}).get("data_") or []
+    ]
+    return {
+        "story_event": story_event,
+        "story_event_group": story_event_group,
+    }
+
+
+def extract_character_tags(char_group: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Build compact `character_tags_dump.json` (`r`, `a`, `g`, `ll`, `ev`, `e`)."""
+    elems_by_char: dict[int, set[int]] = defaultdict(set)
+    for r in (char_group.get("character_element_correlation_master_") or {}).get("data_") or []:
+        cid = int(r.get("character_id_", -1))
+        eid = int(r.get("element_id_", -1))
+        if cid >= 0 and eid >= 0:
+            elems_by_char[cid].add(eid)
+
+    out: dict[str, dict[str, Any]] = {}
+    for r in (char_group.get("character_property_master_") or {}).get("data_") or []:
+        cid = int(r["character_id_"])
+        out[str(cid)] = {
+            "r": int(r["character_rarity_"]),
+            "a": int(r["character_attribute_id_"]),
+            "g": int(r["character_group_id_"]),
+            "ll": int(r["legends_limited_flag_"]),
+            "ev": int(r["event_character_flag_"]),
+            "e": sorted(elems_by_char.get(cid, set())),
+        }
+    return out
+
+
+def extract_permanent_event_banners(mission_group: dict[str, Any]) -> list[int]:
+    """Extract unlocked, released permanent Event-tab (mission_type=2) banner IDs ending in 2100."""
+    perm_sets = {
+        int(r["mission_set_id_"])
+        for r in (mission_group.get("mission_set_master_") or {}).get("data_") or []
+        if int(r.get("mission_type_", -1)) == 2
+        and int(r.get("release_flag_", 0)) == 1
+        and int(r.get("mission_unlock_id_", -1)) == -1
+        and str(r.get("mission_end_date_", "")).startswith("2100/")
+    }
+    banners = {
+        int(m["banner_id_"])
+        for m in (mission_group.get("mission_master_") or {}).get("data_") or []
+        if int(m.get("mission_set_id_", -1)) in perm_sets and int(m.get("banner_id_", -1)) > 0
+    }
+    # Always preserve Z-Missions (1) and Story Progress Support (500)
+    banners.update(b for b in perm_sets if b < 1000)
+    return sorted(banners)
+
+
+def load_master_meta(data_dir: Path | None = None) -> dict[str, Any]:
+    meta_path = (data_dir or DEFAULT_DATA_DIR) / "master_meta.json"
+    if not meta_path.exists():
+        return {}
+    try:
+        return json.loads(meta_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def sync_masters_from_cdn(
+    master_version: int,
+    *,
+    data_dir: Path | None = None,
+    force: bool = False,
+    timeout: float = 25.0,
+    fetcher: Callable[[str], bytes] | None = None,
+) -> dict[str, Any]:
+    """Ensure local story/event/character master dumps match `master_version`.
+
+    Checks `master_meta.json` first (<1ms no-op when already current). When
+    Bandai pushes a new master version, fetches `OriginalMasterVersion` (~1 KB)
+    to see whether `StoryGroup` and/or `CharacterGroup` changed, downloads only
+    the changed group(s) from Bandai's HTTPS CDN, and updates the JSON dumps
+    atomically.
+    """
+    ver = int(master_version)
+    if ver <= 0:
+        return {"ok": False, "updated": False, "reason": "invalid_master_version", "masterVersion": ver}
+
+    target_dir = data_dir or DEFAULT_DATA_DIR
+    story_path = target_dir / "story_master_dump.json"
+    event_path = target_dir / "event_master_dump.json"
+    char_path = target_dir / "character_tags_dump.json"
+    perm_path = target_dir / "permanent_event_banners.json"
+    meta_path = target_dir / "master_meta.json"
+
+    meta = load_master_meta(target_dir)
+    files_exist = story_path.exists() and event_path.exists() and char_path.exists() and perm_path.exists()
+    if not force and files_exist and int(meta.get("master_version") or 0) == ver:
+        return {
+            "ok": True,
+            "updated": False,
+            "masterVersion": ver,
+            "storyGroupVersion": int(meta.get("storygroup_version") or 0),
+            "charGroupVersion": int(meta.get("charactergroup_version") or 0),
+            "missionGroupVersion": int(meta.get("missiongroup_version") or 0),
+        }
+
+    get_bytes = fetcher or (lambda url: _http_get(url, timeout=timeout))
+
+    # 1. Check lightweight per-group manifest first (falls back to full download if unavailable)
+    sg_ver = ver
+    cg_ver = ver
+    mg_ver = ver
+    try:
+        manifest_raw = get_bytes(build_master_url(ver, "OriginalMasterVersion"))
+        manifest = decode_master_version_manifest(manifest_raw)
+        sg_ver = int((manifest.get("storygroup_") or {}).get("version_") or ver)
+        cg_ver = int((manifest.get("charactergroup_") or {}).get("version_") or ver)
+        mg_ver = int((manifest.get("missiongroup_") or {}).get("version_") or ver)
+    except Exception:
+        pass
+
+    need_story = force or not (story_path.exists() and event_path.exists()) or int(meta.get("storygroup_version") or 0) != sg_ver
+    need_char = force or not char_path.exists() or int(meta.get("charactergroup_version") or 0) != cg_ver
+    need_mission = force or not perm_path.exists() or int(meta.get("missiongroup_version") or 0) != mg_ver
+
+    updated_groups: list[str] = []
+    counts: dict[str, int] = dict(meta.get("counts") or {})
+
+    if need_story:
+        raw_sg = get_bytes(build_master_url(ver, "StoryGroup"))
+        sg = decode_master_group(raw_sg)
+        sm_rows = extract_story_master_rows(sg)
+        em_tables = extract_event_master_tables(sg)
+        _atomic_write_json(story_path, sm_rows, compact=True)
+        _atomic_write_json(event_path, em_tables, compact=True)
+        updated_groups.append("StoryGroup")
+        counts["story_master"] = len(sm_rows)
+        counts["story_event"] = len(em_tables["story_event"])
+        counts["story_event_group"] = len(em_tables["story_event_group"])
+
+    if need_char:
+        raw_cg = get_bytes(build_master_url(ver, "CharacterGroup"))
+        cg = decode_master_group(raw_cg)
+        ct = extract_character_tags(cg)
+        _atomic_write_json(char_path, ct, compact=True)
+        updated_groups.append("CharacterGroup")
+        counts["characters"] = len(ct)
+
+    if need_mission:
+        try:
+            raw_mg = get_bytes(build_master_url(ver, "MissionGroup"))
+            mg = decode_master_group(raw_mg)
+            perm_ids = extract_permanent_event_banners(mg)
+            if perm_ids:
+                _atomic_write_json(
+                    perm_path,
+                    {
+                        "description": "Auto-synced permanent Event-tab (mission_type=2) banner IDs ending in 2100/1/1.",
+                        "banner_ids": perm_ids,
+                    },
+                    compact=False,
+                )
+                updated_groups.append("MissionGroup")
+                counts["permanent_banners"] = len(perm_ids)
+        except Exception:
+            if not perm_path.exists():
+                raise
+
+    new_meta = {
+        "master_version": ver,
+        "storygroup_version": sg_ver,
+        "charactergroup_version": cg_ver,
+        "missiongroup_version": mg_ver,
+        "synced_at": int(time.time()),
+        "counts": counts,
+    }
+    _atomic_write_json(meta_path, new_meta, compact=False)
+
+    return {
+        "ok": True,
+        "updated": bool(updated_groups),
+        "updatedGroups": updated_groups,
+        "masterVersion": ver,
+        "storyGroupVersion": sg_ver,
+        "charGroupVersion": cg_ver,
+        "missionGroupVersion": mg_ver,
+        "counts": counts,
+    }

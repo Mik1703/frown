@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "frown"
+version = "0.3.0"
+description = "FROWN — Headless farm bot, interactive TUI, and CLI for Dragon Ball Legends"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.11"
+dependencies = ["rich>=13.0", "prompt-toolkit>=3.0", "cryptography>=41.0"]
+
+[project.urls]
+Homepage = "https://github.com/Mik1703/frown"
+Repository = "https://github.com/Mik1703/frown"
+Issues = "https://github.com/Mik1703/frown/issues"
+
+[project.scripts]
+frown = "frown.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
