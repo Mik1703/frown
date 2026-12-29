@@ -635,7 +635,7 @@ class FrownTUI:
                 MenuItem("Story Farming", pending_hint, value="story"),
                 MenuItem("Event Farming", "Live open events (auto-skips Story-locked/restricted)", value="events"),
                 MenuItem("Daily Routine", "Daily Login, Stamps, Adventures, Daily Claims & Skip", value="daily"),
-                MenuItem("Claim Rewards", "Permanent missions + Z Missions + Present Box", value="claim"),
+                MenuItem("Claim Rewards", "All active missions (Story, Z, Events, Daily) + Present Box", value="claim"),
                 MenuItem("Adventures Auto-Loop", "Coming soon", value="adv", disabled=True),
             ]
             ev, val = self._menu(
@@ -658,9 +658,15 @@ class FrownTUI:
     def _screen_story_picker(self, creds: AccountCredentials) -> None:
         cached = self.status_cache.get(creds.name)
         rem_txt = f"{cached['storyPendingStages']} pending" if cached and "storyPendingStages" in cached else "uncleared only"
+        total_stages = int(cached.get("storyTotalMainStages") or 0) if cached else 0
+        all_hint = (
+            f"Replay all {total_stages:,} stages (NORMAL + Brutal + HARD)"
+            if total_stages > 0
+            else "Replay all Story stages (NORMAL + Brutal + HARD)"
+        )
         items = [
             MenuItem("Farm Incomplete (Resume)", f"Only uncleared stages ({rem_txt})", value="resume"),
-            MenuItem("Farm Full Story (All)", "Replay all 1,039 stages (NORMAL + Brutal + HARD)", value="all"),
+            MenuItem("Farm Full Story (All)", all_hint, value="all"),
             MenuItem("Custom Filter", "Choose Mode (All/Normal/Hard) & Parts (e.g. 1-4)", value="custom"),
         ]
         ev, val = self._menu(
@@ -875,7 +881,7 @@ class FrownTUI:
                 MenuItem(f"Farming Speed          [ {self.prefs.speed} ]", "ENTER cycles: safe → fast → turbo", value="speed"),
                 MenuItem(
                     f"Auto-Claim Rewards     [ {'ON' if self.prefs.auto_claim else 'OFF'} ]",
-                    "Sweep permanent missions while farming",
+                    "Sweep active missions & Present Box while farming",
                     value="auto_claim",
                 ),
                 MenuItem(
@@ -1429,14 +1435,14 @@ class FrownTUI:
 
         self._clear_and_header(
             f"CLAIMING REWARDS · {creds.name}",
-            "Sweeping permanent missions, Z Missions, and Present Box...",
+            "Sweeping all active missions (Story, Z, Events, Daily) and Present Box...",
             badge=("SWEEPING", "primary"),
         )
         try:
             with self.console.status("[cyan]Claiming rewards...[/cyan]", spinner="dots"):
                 with HeadlessRunner(creds, accounts_dir=self.accounts_dir) as runner:
                     before = runner.get_status()
-                    res = runner.claim_all_rewards(permanent_only=True)
+                    res = runner.claim_all_rewards(permanent_only=False)
                     after = runner.get_status()
             self.status_cache[creds.name] = after
         except Exception as exc:
@@ -1454,7 +1460,7 @@ class FrownTUI:
         tbl.add_row("Present Box", f"received={pres.get('claimed', 0)} ({pres.get('batches', 0)} batches)")
         self._show_message_screen(
             title=f"REWARDS CLAIMED · {creds.name}",
-            subtitle="Permanent missions & Present Box sweep complete.",
+            subtitle="Active missions & Present Box sweep complete.",
             badge=("DONE", "success"),
             extra=tbl,
             border_style="green",

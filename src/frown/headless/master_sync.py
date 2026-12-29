@@ -197,24 +197,61 @@ def extract_character_tags(char_group: dict[str, Any]) -> dict[str, dict[str, An
     return out
 
 
+def _norm_master_date(val: Any) -> str:
+    return " ".join(str(val or "").strip().split())
+
+
+def extract_event_mission_banners(mission_group: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract all released, unlocked Event-tab (mission_type=2) banners with JST start/end dates.
+
+    Covers both permanent banners (end_date starting with `2100/`) and dated temporary
+    campaign/event banners so runtime claiming can filter dynamically by current JST time
+    with zero manual banner ID maintenance.
+    """
+    sets_by_id: dict[int, tuple[str, str, bool]] = {}
+    for r in (mission_group.get("mission_set_master_") or {}).get("data_") or []:
+        if (
+            int(r.get("mission_type_", -1)) == 2
+            and int(r.get("release_flag_", 0)) == 1
+            and int(r.get("mission_unlock_id_", -1)) == -1
+        ):
+            sid = int(r["mission_set_id_"])
+            start = _norm_master_date(r.get("mission_start_date_"))
+            end = _norm_master_date(r.get("mission_end_date_"))
+            perm = end.startswith("2100/")
+            sets_by_id[sid] = (start, end, perm)
+
+    by_banner: dict[int, dict[str, Any]] = {}
+
+    def _merge(bid: int, start: str, end: str, perm: bool) -> None:
+        cur = by_banner.get(bid)
+        if cur is None:
+            by_banner[bid] = {"id": bid, "start": start, "end": end, "permanent": perm}
+            return
+        if perm:
+            cur["permanent"] = True
+        if start and (not cur["start"] or start < cur["start"]):
+            cur["start"] = start
+        if end and (not cur["end"] or end > cur["end"]):
+            cur["end"] = end
+
+    for m in (mission_group.get("mission_master_") or {}).get("data_") or []:
+        sid = int(m.get("mission_set_id_", -1))
+        bid = int(m.get("banner_id_", -1))
+        if sid in sets_by_id and bid > 0:
+            _merge(bid, *sets_by_id[sid])
+
+    # Always preserve permanent small set IDs (e.g. Z-Missions=1, 10, Story Support=500)
+    for sid, (start, end, perm) in sets_by_id.items():
+        if perm and sid < 1000:
+            _merge(sid, start, end, True)
+
+    return [by_banner[k] for k in sorted(by_banner)]
+
+
 def extract_permanent_event_banners(mission_group: dict[str, Any]) -> list[int]:
     """Extract unlocked, released permanent Event-tab (mission_type=2) banner IDs ending in 2100."""
-    perm_sets = {
-        int(r["mission_set_id_"])
-        for r in (mission_group.get("mission_set_master_") or {}).get("data_") or []
-        if int(r.get("mission_type_", -1)) == 2
-        and int(r.get("release_flag_", 0)) == 1
-        and int(r.get("mission_unlock_id_", -1)) == -1
-        and str(r.get("mission_end_date_", "")).startswith("2100/")
-    }
-    banners = {
-        int(m["banner_id_"])
-        for m in (mission_group.get("mission_master_") or {}).get("data_") or []
-        if int(m.get("mission_set_id_", -1)) in perm_sets and int(m.get("banner_id_", -1)) > 0
-    }
-    # Always preserve Z-Missions (1) and Story Progress Support (500)
-    banners.update(b for b in perm_sets if b < 1000)
-    return sorted(banners)
+    return [int(b["id"]) for b in extract_event_mission_banners(mission_group) if b.get("permanent")]
 
 
 def load_master_meta(data_dir: Path | None = None) -> dict[str, Any]:
@@ -255,7 +292,13 @@ def sync_masters_from_cdn(
     meta_path = target_dir / "master_meta.json"
 
     meta = load_master_meta(target_dir)
-    files_exist = story_path.exists() and event_path.exists() and char_path.exists() and perm_path.exists()
+    perm_has_all = False
+    if perm_path.exists():
+        try:
+            perm_has_all = isinstance(json.loads(perm_path.read_text(encoding="utf-8")).get("all_banners"), list)
+        except Exception:
+            perm_has_all = False
+    files_exist = story_path.exists() and event_path.exists() and char_path.exists() and perm_path.exists() and perm_has_all
     if not force and files_exist and int(meta.get("master_version") or 0) == ver:
         return {
             "ok": True,
@@ -283,7 +326,7 @@ def sync_masters_from_cdn(
 
     need_story = force or not (story_path.exists() and event_path.exists()) or int(meta.get("storygroup_version") or 0) != sg_ver
     need_char = force or not char_path.exists() or int(meta.get("charactergroup_version") or 0) != cg_ver
-    need_mission = force or not perm_path.exists() or int(meta.get("missiongroup_version") or 0) != mg_ver
+    need_mission = force or not (perm_path.exists() and perm_has_all) or int(meta.get("missiongroup_version") or 0) != mg_ver
 
     updated_groups: list[str] = []
     counts: dict[str, int] = dict(meta.get("counts") or {})
@@ -312,18 +355,21 @@ def sync_masters_from_cdn(
         try:
             raw_mg = get_bytes(build_master_url(ver, "MissionGroup"))
             mg = decode_master_group(raw_mg)
-            perm_ids = extract_permanent_event_banners(mg)
-            if perm_ids:
+            all_banners = extract_event_mission_banners(mg)
+            perm_ids = [int(b["id"]) for b in all_banners if b.get("permanent")]
+            if all_banners:
                 _atomic_write_json(
                     perm_path,
                     {
-                        "description": "Auto-synced permanent Event-tab (mission_type=2) banner IDs ending in 2100/1/1.",
+                        "description": "Auto-synced Event-tab (mission_type=2) banners: permanent (`banner_ids`) and all unlocked dated banners (`all_banners`, JST).",
                         "banner_ids": perm_ids,
+                        "all_banners": all_banners,
                     },
                     compact=False,
                 )
                 updated_groups.append("MissionGroup")
                 counts["permanent_banners"] = len(perm_ids)
+                counts["event_banners"] = len(all_banners)
         except Exception:
             if not perm_path.exists():
                 raise

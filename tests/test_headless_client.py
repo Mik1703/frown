@@ -356,8 +356,15 @@ def test_headless_storyfarm_handles_dialogue_normal_raidsync_and_stamina_stop(tm
     assert summary["stopped_at"] == 10010103
     assert summary["cleared"] == 4
     assert summary["raid_synced"] == 1
-    # Verify permanent mission types + Z Missions (bannerId=1,10,500) were swept and daily/temp (mt=3) was NOT
+    # Verify Story Farm sweeps normal missions, Z Missions (bannerId=1), and full active missions on final sweep
     assert any(mt == 0 for _, mt in claim_calls)
+    assert any(bid == 1 and mt == 2 for bid, mt in claim_calls)
+    assert any(bid == -1 and mt == 2 for bid, mt in claim_calls)
+    assert any(mt == 3 for _, mt in claim_calls)
+
+    # Verify explicit permanent_only=True still skips temporary Event (-1, mt=2) and Daily (mt=3)
+    claim_calls.clear()
+    runner.claim_all_rewards(permanent_only=True, include_daily=False, include_events=False)
     assert any(bid == 1 and mt == 2 for bid, mt in claim_calls)
     assert all(not (bid == -1 and mt == 2) for bid, mt in claim_calls)
     assert all(mt != 3 for _, mt in claim_calls)
@@ -1225,7 +1232,24 @@ def test_master_sync_cdn_decode_and_incremental_update(tmp_path):
                             "mission_type_": 2,
                             "release_flag_": 1,
                             "mission_unlock_id_": -1,
+                            "mission_start_date_": "2020/9/16  15:00:00",
                             "mission_end_date_": "2100/1/1  0:00:00",
+                        },
+                        {
+                            "mission_set_id_": 8371,
+                            "mission_type_": 2,
+                            "release_flag_": 1,
+                            "mission_unlock_id_": -1,
+                            "mission_start_date_": "2026/12/23  15:00:00",
+                            "mission_end_date_": "2026/12/31  15:00:00",
+                        },
+                        {
+                            "mission_set_id_": 9999,
+                            "mission_type_": 2,
+                            "release_flag_": 1,
+                            "mission_unlock_id_": 55,  # locked paid/key set -> ignored
+                            "mission_start_date_": "2026/12/23  15:00:00",
+                            "mission_end_date_": "2027/1/13  15:00:00",
                         },
                     ]
                 },
@@ -1234,6 +1258,8 @@ def test_master_sync_cdn_decode_and_incremental_update(tmp_path):
                         {"mission_set_id_": 1, "banner_id_": 1},
                         {"mission_set_id_": 500, "banner_id_": 500},
                         {"mission_set_id_": 3201, "banner_id_": 22000},
+                        {"mission_set_id_": 8371, "banner_id_": 2612231},
+                        {"mission_set_id_": 9999, "banner_id_": 999999},
                     ]
                 },
             }
@@ -1267,6 +1293,18 @@ def test_master_sync_cdn_decode_and_incremental_update(tmp_path):
     assert ct == {"9000": {"r": 1, "a": 6, "g": 0, "ll": 0, "ev": 0, "e": [1, 10000]}}
     pb = json.loads((tmp_path / "permanent_event_banners.json").read_text(encoding="utf-8"))
     assert pb["banner_ids"] == [1, 500, 22000]
+    assert [b["id"] for b in pb["all_banners"]] == [1, 500, 22000, 2612231]
+
+    # Dynamic JST date filtering: active during Dec 29 2026, dropped after Dec 31 2026
+    from datetime import datetime, timedelta, timezone
+    from frown.headless.runner import load_active_event_banner_ids
+
+    jst = timezone(timedelta(hours=9))
+    during = datetime(2026, 12, 29, 12, 0, 0, tzinfo=jst)
+    after_end = datetime(2027, 1, 2, 12, 0, 0, tzinfo=jst)
+    assert load_active_event_banner_ids(tmp_path / "permanent_event_banners.json", now=during) == [1, 500, 22000, 2612231]
+    assert load_active_event_banner_ids(tmp_path / "permanent_event_banners.json", now=after_end) == [1, 500, 22000]
+    assert load_active_event_banner_ids(tmp_path / "permanent_event_banners.json", include_temporary=False, now=during) == [1, 500, 22000]
 
     # 2. Same master_version -> 0 HTTP requests (instant no-op)
     r2 = sync_masters_from_cdn(583654, data_dir=tmp_path, fetcher=fake_fetch)

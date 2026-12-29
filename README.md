@@ -22,10 +22,10 @@
 - **Account Creation & Official Bandai Namco ID Support** — Create brand-new accounts (via Bandai's official Capy CAPTCHA popup — never bypassed), auto-complete the tutorial (`0 CC` spent), and import, link, or unlink accounts through Bandai Namco ID OAuth.
 - **Automated Farming Modules** *(actively expanding)*:
   - **Story Farming** — Clears all Normal and Hard Story Parts (including raid-sync stages) with exact per-stage challenge stars, full replay or resume-uncleared modes, and `safe` / `fast` / `turbo` speed presets.
-  - **Live Event Farming** — Farms unlocked stages across Recommended, Original Series, Upgrade, and Special tabs; automatically stages compliant teams into a spare party slot and cleanly skips story-locked, key-gated, or roster-restricted stages.
-  - **Auto Rewards & Present Box Sweeps** — Automatically sweeps permanent missions, Z Missions, and Present Box gifts during farming or on demand (`claim` / `claim --all`).
+  - **Live Event Farming** — Farms unlocked permanent and temporary stages across Recommended, Original Series, Upgrade, and Special tabs; automatically stages compliant teams into a spare party slot and cleanly skips story-locked, key-gated, or roster-restricted stages.
+  - **Auto Rewards & Present Box Sweeps** — Automatically sweeps all unlocked active missions (Story, Z Missions, Daily, and permanent + active temporary Event mission banners) and Present Box gifts during farming or on demand (`claim`).
   - **Daily Routine (`daily`)** — Runs daily login check-in, Stamp Rally claims, finished Adventures collection, rewards sweep, and optional skip-ticket farming with structured JSON receipts.
-- **Automatic Game Data & API Version Sync** — Automatically downloads updated stage, event, character, and permanent-banner catalogs from the game's CDN whenever new content drops, and auto-detects `API_VERSION` bumps after game updates. No manual stage ID edits required.
+- **Automatic Game Data & API Version Sync** — Automatically downloads updated stage, event, character, and active mission-banner catalogs from the game's CDN whenever new content drops, and auto-detects `API_VERSION` bumps after game updates. No manual stage or event ID edits required.
 - **Multi-Account Parallel Farming** — Isolated credential files (`accounts/`) with per-account process locks so you can safely farm multiple accounts simultaneously across separate terminals.
 - **Hard `0 CC` Spend Guard** — Paid summons, shop purchases, and Chrono Crystal stamina refills are disabled by default (only the free tutorial summon is permitted).
 
@@ -64,7 +64,7 @@ Simply run `frown` and navigate with `↑` / `↓`, `Enter`, and `Esc`:
 
 - **Create a fresh account:** Select **Accounts → Create New Account** → solve Bandai's official Capy popup → FROWN automatically finishes the tutorial (`0 CC` spent).
 - **Import an existing account:** Select **Accounts → Login with Bandai Namco ID** → sign in through Bandai's official popup.
-- **Start farming:** Select **Story Farm**, **Event Farm**, **Claim Rewards**, or **Daily Routine** from the main menu.
+- **Start farming:** Select **Start Farming → Story Farming / Event Farming / Daily Routine / Claim Rewards** from the main menu.
 
 ### 2. CLI Commands
 
@@ -81,11 +81,11 @@ frown -a myacc status                     # Live ZLv, CC, EN, Skip Tickets, Part
 
 # Farming & daily automation
 frown -a myacc story resume --speed fast  # Farm all uncleared Normal + Hard Story stages
-frown -a myacc story --speed turbo        # Full Story replay (auto-claims permanent rewards)
-frown -a myacc events --speed fast        # Farm all unlocked live Event stages
+frown -a myacc story --speed turbo        # Full Story replay (auto-claims missions & Present Box)
+frown -a myacc events --speed fast        # Farm all unlocked live Event stages (permanent & temporary)
 frown -a myacc events list                # Inspect live Event tabs and unlock status
-frown -a myacc claim                      # Claim permanent missions, Z Missions & Present Box
-frown -a myacc claim --all                # Include temporary/seasonal event missions too
+frown -a myacc claim                      # Claim all active unlocked missions + Present Box
+frown -a myacc claim --permanent-only     # Optional: permanent missions & Z Missions only
 frown -a myacc daily                      # Daily check-in, Stamps, finished Adventures & claims
 
 # Maintenance

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import time
 from pathlib import Path
@@ -125,6 +126,19 @@ def load_character_tags(path: Path | None = None) -> dict[int, dict[str, Any]]:
     return out
 
 
+_JST = timezone(timedelta(hours=9))
+
+
+def _parse_jst_date(val: Any) -> datetime | None:
+    s = " ".join(str(val or "").strip().split())
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y/%m/%d %H:%M:%S").replace(tzinfo=_JST)
+    except ValueError:
+        return None
+
+
 def load_permanent_event_banner_ids(path: Path | None = None) -> list[int]:
     p = path or DEFAULT_PERM_BANNERS
     if p.exists():
@@ -133,6 +147,43 @@ def load_permanent_event_banner_ids(path: Path | None = None) -> list[int]:
         if isinstance(ids, list):
             return [int(x) for x in ids]
     return [1, 10, 500]
+
+
+def load_active_event_banner_ids(
+    path: Path | None = None,
+    *,
+    include_temporary: bool = True,
+    now: datetime | None = None,
+) -> list[int]:
+    """Return unlocked Event-tab (mission_type=2) banner IDs active right now (JST).
+
+    Always includes permanent banners (`2100/1/1`). When `include_temporary=True`,
+    also includes every dated campaign/event banner whose `[start, end]` window
+    contains the current JST time (zero hardcoded temporary IDs).
+    """
+    if not include_temporary:
+        return load_permanent_event_banner_ids(path)
+    p = path or DEFAULT_PERM_BANNERS
+    if not p.exists():
+        return [1, 10, 500]
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("all_banners"), list):
+        cur = now.astimezone(_JST) if now is not None else datetime.now(_JST)
+        active: list[int] = []
+        for entry in data["all_banners"]:
+            if not isinstance(entry, dict) or "id" not in entry:
+                continue
+            bid = int(entry["id"])
+            if entry.get("permanent"):
+                active.append(bid)
+                continue
+            ds = _parse_jst_date(entry.get("start"))
+            de = _parse_jst_date(entry.get("end"))
+            if ds is not None and de is not None and ds <= cur <= de:
+                active.append(bid)
+        if active:
+            return sorted(set(active))
+    return load_permanent_event_banner_ids(path)
 
 
 class HeadlessRunner:
@@ -310,11 +361,11 @@ class HeadlessRunner:
     def claim_all_rewards(
         self,
         *,
-        permanent_only: bool = True,
-        include_daily: bool = False,
-        include_events: bool = False,
+        permanent_only: bool = False,
+        include_daily: bool = True,
+        include_events: bool = True,
     ) -> dict[str, Any]:
-        """Claim permanent missions (0,1,6,10,11 + 2100/1/1 Z Missions), optional Daily (3)/Events (2), + Present Box."""
+        """Claim unlocked missions (Story/Normal, Z-Missions, Special, Intermediate, Daily, and active Event banners) + Present Box."""
         # Always sync mission state before claiming: Bandai's server lazy-evaluates
         # Z-Missions (bannerId=1) only when GetMissionInfoProto(mt=1) is queried!
         try:
@@ -330,42 +381,52 @@ class HeadlessRunner:
                 extra.append(3)
             types_to_claim = self.PERMANENT_MISSION_TYPES + tuple(extra)
         else:
-            types_to_claim = self.ALL_MISSION_TYPES
+            types_to_claim = tuple(
+                mt for mt in self.ALL_MISSION_TYPES if (include_daily or mt != 3) and (include_events or mt != 2)
+            )
         missions: dict[int, int] = {}
         for mt in types_to_claim:
             res = self.api.claim_mission_bulk(-1, mt)
             missions[mt] = res.get("resultBytes", 0) if res.get("ok") else -1
 
-        perm_banners: dict[int, int] = {}
+        # Banner-grouped Event-tab missions (mission_type=2) require explicit bannerId RPCs
+        # (bannerId=-1 does not claim Z-Missions or campaign event banners!).
+        if self.perm_banners_path == DEFAULT_PERM_BANNERS:
+            self.sync_master_data()
+        sweep_temp_banners = (not permanent_only) or include_events
+        banner_ids = load_active_event_banner_ids(
+            self.perm_banners_path,
+            include_temporary=sweep_temp_banners,
+        )
+        event_banners: dict[int, int] = {}
         z_jumped = False
-        if permanent_only and 2 not in types_to_claim:
-            if self.perm_banners_path == DEFAULT_PERM_BANNERS and not self.perm_banners_path.exists():
-                self.sync_master_data()
-            for bid in load_permanent_event_banner_ids(self.perm_banners_path):
-                res = self.api.claim_mission_bulk(bid, 2)
-                n_bytes = res.get("resultBytes", 0) if res.get("ok") else 0
-                perm_banners[bid] = n_bytes
-                # Claiming Z Missions can jump Z-Level and unlock chained "Reach Z Level N" milestones;
-                # run quick follow-up passes until the chain settles.
-                if bid in (1, 10) and n_bytes > 100:
-                    z_jumped = True
-                    for _ in range(6):
-                        res2 = self.api.claim_mission_bulk(bid, 2)
-                        n2 = res2.get("resultBytes", 0) if res2.get("ok") else 0
-                        perm_banners[bid] += n2
-                        if n2 <= 100:
-                            break
-            if z_jumped:
-                # Re-sweep Special/Intermediate/Normal once after a Z-Level jump
-                for mt in (0, 1, 6, 10):
-                    r_extra = self.api.claim_mission_bulk(-1, mt)
-                    if r_extra.get("ok"):
-                        missions[mt] = max(missions.get(mt, 0), r_extra.get("resultBytes", 0))
+        for bid in banner_ids:
+            res = self.api.claim_mission_bulk(bid, 2)
+            n_bytes = res.get("resultBytes", 0) if res.get("ok") else 0
+            event_banners[bid] = n_bytes
+            # Claiming Z Missions can jump Z-Level and unlock chained "Reach Z Level N" milestones;
+            # run quick follow-up passes until the chain settles.
+            if bid in (1, 10) and n_bytes > 100:
+                z_jumped = True
+                for _ in range(6):
+                    res2 = self.api.claim_mission_bulk(bid, 2)
+                    n2 = res2.get("resultBytes", 0) if res2.get("ok") else 0
+                    event_banners[bid] += n2
+                    if n2 <= 100:
+                        break
+        if z_jumped:
+            # Re-sweep Special/Intermediate/Normal once after a Z-Level jump
+            for mt in (0, 1, 6, 10):
+                r_extra = self.api.claim_mission_bulk(-1, mt)
+                if r_extra.get("ok"):
+                    missions[mt] = max(missions.get(mt, 0), r_extra.get("resultBytes", 0))
 
         presents = self.claim_all_presents()
         out: dict[str, Any] = {"missions": missions, "presents": presents}
-        if perm_banners:
-            out["permanent_event_banners"] = perm_banners
+        if event_banners:
+            out["event_banners"] = event_banners
+            if permanent_only and not include_events:
+                out["permanent_event_banners"] = event_banners
         return out
 
     def _candidate_parties(
@@ -524,7 +585,7 @@ class HeadlessRunner:
 
         - Resolves exact per-stage challenge bitmasks from story master data.
         - Auto-handles Brutal Rematch raid-sync prerequisites via UpdateRaidStoryStatusProto.
-        - Auto-claims permanent rewards + Present Box (with sticky-flag throttle).
+        - Auto-claims active missions & Present Box (fast mid-run sweeps + full active sweep at finish).
         - Hard zero-CC guard: stops cleanly with `status="stamina_empty"` if out of EN.
         """
         preset = SPEED_PRESETS.get(speed, SPEED_PRESETS["safe"])
@@ -562,7 +623,7 @@ class HeadlessRunner:
 
         if not stages:
             if auto_claim:
-                self.claim_all_rewards(permanent_only=True)
+                self.claim_all_rewards(permanent_only=False)
                 summary["claim_sweeps"] += 1
             summary["status"] = "up_to_date"
             return summary
@@ -577,7 +638,7 @@ class HeadlessRunner:
         learned_party: dict[tuple[int, int, int], tuple[int, list[int], int]] = {}
 
         if auto_claim:
-            self.claim_all_rewards(permanent_only=True)
+            self.claim_all_rewards(permanent_only=True, include_daily=False, include_events=False)
             summary["claim_sweeps"] += 1
 
         stages_since_claim = 0
@@ -754,7 +815,7 @@ class HeadlessRunner:
                 if ach == 1 and claimed_prev:
                     sticky_achieved = True
                 if (not sticky_achieved) or (part_boundary and stages_since_claim >= 20) or stages_since_claim >= sticky_interval or periodic_due:
-                    self.claim_all_rewards(permanent_only=True)
+                    self.claim_all_rewards(permanent_only=True, include_daily=False, include_events=False)
                     summary["claim_sweeps"] += 1
                     stages_since_claim = 0
                     claimed_prev = True
@@ -767,7 +828,7 @@ class HeadlessRunner:
                 time.sleep(s_delay)
 
         if auto_claim:
-            self.claim_all_rewards(permanent_only=True)
+            self.claim_all_rewards(permanent_only=False)
             summary["claim_sweeps"] += 1
 
         summary["elapsed_s"] = round(time.perf_counter() - t_start, 2)
@@ -816,8 +877,8 @@ class HeadlessRunner:
                 adv_summary["completed"] = int(cr.get("completed") or 0)
                 adv_summary["status"] = "ok" if cr.get("ok") else f"status={cr.get('status')}"
 
-        # 4. Sweep permanent + Daily missions + Present Box
-        first_claim = self.claim_all_rewards(permanent_only=True, include_daily=include_daily_missions)
+        # 4. Sweep all active unlocked missions (permanent + temporary Event banners + optional Daily) + Present Box
+        first_claim = self.claim_all_rewards(permanent_only=False, include_daily=include_daily_missions)
 
         # 5. Optional skip-ticket farm (0 CC hard guard, respects EN & ticket reserve floors)
         skip_summary: dict[str, Any] | None = None
@@ -854,7 +915,7 @@ class HeadlessRunner:
                     time.sleep(run_delay)
 
             # Final claim sweep after farming
-            self.claim_all_rewards(permanent_only=True, include_daily=include_daily_missions)
+            self.claim_all_rewards(permanent_only=False, include_daily=include_daily_missions)
 
         after = self.get_status()
         deltas = {
@@ -1209,7 +1270,7 @@ class HeadlessRunner:
 
         if not stages:
             if auto_claim:
-                self.claim_all_rewards(permanent_only=True, include_events=True)
+                self.claim_all_rewards(permanent_only=False)
                 summary["claim_sweeps"] += 1
             summary["status"] = "up_to_date"
             summary["elapsed_s"] = 0.0
@@ -1283,7 +1344,7 @@ class HeadlessRunner:
             # earlier stages in this group (e.g. an F2P Event character just dropped from mission/stage rewards!).
             if not possible and last_cleared_grp == grp:
                 if auto_claim and stages_since_claim > 0:
-                    self.claim_all_rewards(permanent_only=True, include_events=True)
+                    self.claim_all_rewards(permanent_only=False)
                     summary["claim_sweeps"] += 1
                     stages_since_claim = 0
                 refreshed = self.api.get_items_state()
@@ -1439,7 +1500,7 @@ class HeadlessRunner:
 
             stages_since_claim += 1
             if auto_claim and stages_since_claim >= 35:
-                self.claim_all_rewards(permanent_only=True, include_events=True)
+                self.claim_all_rewards(permanent_only=False)
                 summary["claim_sweeps"] += 1
                 stages_since_claim = 0
                 refreshed = self.api.get_items_state()
@@ -1449,7 +1510,7 @@ class HeadlessRunner:
                 time.sleep(s_delay)
 
         if auto_claim:
-            self.claim_all_rewards(permanent_only=True, include_events=True)
+            self.claim_all_rewards(permanent_only=False)
             summary["claim_sweeps"] += 1
 
         merged_skipped = dict(skipped_reasons)

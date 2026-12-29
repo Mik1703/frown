@@ -1,7 +1,7 @@
 """FROWN — Lightweight interactive terminal shell & one-liner CLI for Dragon Ball Legends.
 
 Usage:
-  frown                                  # Launch interactive terminal shell
+  frown                                  # Launch interactive keyboard TUI (`--shell` for command shell)
   frown accounts                         # List saved accounts
   frown new fresh1 --player-name Hero    # Create fresh account (Capy popup + auto tutorial)
   frown login main1                      # Import account via official Bandai Namco ID popup
@@ -9,7 +9,7 @@ Usage:
   frown -a fresh1 status                 # Live account dashboard
   frown -a fresh1 story --speed fast     # Farm full story (NORMAL + Brutal + HARD)
   frown -a fresh1 story resume           # Farm only uncleared story stages
-  frown -a fresh1 claim                  # Sweep permanent missions + Z Missions + Present Box
+  frown -a fresh1 claim                  # Sweep all unlocked active missions + Present Box
 """
 
 from __future__ import annotations
@@ -296,10 +296,10 @@ def render_help(*, out: Console = console) -> None:
         ("unlink [--yes]", "Unlink Bandai Namco ID from the active account"),
         ("delete <name> [--yes]", "Remove a saved local account file (does not delete server data)"),
         ("status", "Show live ZLv, CC, EN, Tickets, Bandai ID, and Story progress"),
-        ("story [--speed safe|fast|turbo] [--parts 1-5]", "Farm the entire story (auto-claims permanent rewards)"),
+        ("story [--speed safe|fast|turbo] [--parts 1-5]", "Farm the entire story (auto-claims missions & Present Box)"),
         ("story resume [--speed fast] [--mode all|normal|hard]", "Farm only uncleared stages from where you left off"),
         ("events [list] [--zero-en] [--groups IDs] [--speed fast]", "Farm unlocked live Events (auto-skips Story-locked/restricted)"),
-        ("claim [--all]", "Sweep permanent missions + Z Missions + Present Box"),
+        ("claim [--permanent-only]", "Sweep all active unlocked missions (Story, Z, Events, Daily) + Present Box"),
         ("daily [--skip-stage ID] [--max-runs N] [--receipt FILE]", "Daily login, Stamps, Adventures, Claims, optional skip-farm"),
         ("checkin", "Run CheckNewDay (daily login reset & login day count)"),
         ("check-version [--save] / set-version <N>", "Check or update API_VERSION after a game update"),
@@ -665,14 +665,16 @@ class FrownController:
         self,
         account: str | None = None,
         *,
-        all_missions: bool = False,
+        all_missions: bool = True,
+        permanent_only: bool = False,
         as_json: bool = False,
     ) -> int:
         creds = self.resolve_account(account)
+        perm = bool(permanent_only) or (not all_missions)
         with console.status(f"[cyan]Sweeping rewards on {creds.name}...[/cyan]", spinner="dots"):
             with HeadlessRunner(creds, accounts_dir=self.accounts_dir) as runner:
                 before = runner.get_status()
-                res = runner.claim_all_rewards(permanent_only=not all_missions)
+                res = runner.claim_all_rewards(permanent_only=perm, include_daily=not perm, include_events=not perm)
                 after = runner.get_status()
 
         if as_json:
@@ -687,8 +689,8 @@ class FrownController:
         tbl.add_row("Zeni", _fmt_delta(before.get("zeni"), after.get("zeni")))
         tbl.add_row("Skip Tickets", _fmt_delta(before.get("skipTickets"), after.get("skipTickets")))
         missions_map = res.get("missions") or {}
-        perm_map = res.get("permanent_event_banners") or {}
-        m_hits = sum(1 for v in list(missions_map.values()) + list(perm_map.values()) if isinstance(v, int) and v > 85)
+        banners_map = res.get("event_banners") or res.get("permanent_event_banners") or {}
+        m_hits = sum(1 for v in list(missions_map.values()) + list(banners_map.values()) if isinstance(v, int) and v > 85)
         pres = res.get("presents") or {}
         tbl.add_row(
             "Swept",
@@ -1262,9 +1264,10 @@ def build_parser() -> argparse.ArgumentParser:
     tu.add_argument("--player-name", default="FrownBot", help="In-game name (max 10 chars)")
 
     # claim / claim-rewards
-    cl = sub.add_parser("claim", aliases=["claim-rewards"], help="Sweep permanent missions, Z Missions & Present Box")
+    cl = sub.add_parser("claim", aliases=["claim-rewards"], help="Sweep all active unlocked missions (Story, Z, Events, Daily) & Present Box")
     cl.add_argument("-a", "--account", dest="cmd_account", help="Account alias")
-    cl.add_argument("--all", dest="all_missions", action="store_true", help="Also sweep temporary/seasonal mission types")
+    cl.add_argument("--permanent-only", dest="permanent_only", action="store_true", help="Only sweep permanent missions & Z Missions (skip temporary Event & Daily missions)")
+    cl.add_argument("--all", dest="all_missions", action="store_true", help=argparse.SUPPRESS)
 
     # story / storyfarm
     sf = sub.add_parser("story", aliases=["storyfarm"], help="Farm story (full story by default; `story resume` for uncleared)")
@@ -1394,7 +1397,12 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
     if cmd == "tutorial":
         return controller.do_tutorial(acc, player_name=args.player_name)
     if cmd in ("claim", "claim-rewards"):
-        return controller.do_claim(acc, all_missions=args.all_missions, as_json=as_json)
+        return controller.do_claim(
+            acc,
+            all_missions=not getattr(args, "permanent_only", False),
+            permanent_only=bool(getattr(args, "permanent_only", False)),
+            as_json=as_json,
+        )
     if cmd in ("story", "storyfarm"):
         incomplete = bool(args.incomplete_flag) or args.scope in ("resume", "incomplete")
         return controller.do_story(
