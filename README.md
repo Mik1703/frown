@@ -9,6 +9,10 @@
 > **The first actively maintained, publicly available headless protocol farm bot for Dragon Ball Legends.**
 > Unlike screen-clicker or OpenCV macro tools that require BlueStacks, rooted emulators, or Frida, FROWN talks directly to the game servers from your terminal in pure Python — lightweight, fast, and capable of running multiple accounts in parallel.
 
+<p align="center">
+  <img src="assets/preview.webp" alt="FROWN demo — install, account creation, Bandai Namco ID link, and headless farming" width="100%" />
+</p>
+
 ---
 
 ## Key Features
