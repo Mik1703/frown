@@ -1668,3 +1668,102 @@ def test_event_farming_fixes_support_16110_zpow_100_sorty3_clean_bench_15020_and
     assert 702302 in played_order and 31093004 in played_order and 31035010 in played_order
     assert (5010, 6) in claim_calls  # Story Special Missions (mt=6, banner=5010) auto-swept!
     assert res["failed"] == []
+
+
+def test_zenkai_and_level_roster_selection_picks_zenkai_unit_over_party1(tmp_path: Path):
+    from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CMD_UPDATE_PARTY_INFO
+
+    # 31226011: s1=(4, 50020, 16000) -> requires Zenkai I+ on tag 50020.
+    #   Party 0 has char 46 (tag 50020, Lv 5000, zpow=700, NO Zenkai);
+    #   Box has char 138 (tag 50020, zpow=2400 = 6*, awaken=1105 -> NOT 7*, NOT Zenkai!)
+    #   Box has char 287 (tag 50020, zpow=3000 = 7*, awaken=7000 -> ZENKAI VII!).
+    #   Bot MUST pick char 287 instead of Party 0's char 46 or 6* char 138!
+    # 35011502: s1=(5, 252), s2=(0, 5000) -> char 252 is Lv 1 -> MUST pre-skip with 0 Play calls!
+    master_rows = [
+        [31226011, 1, 1, 6, -1, -1, -1, 4, 50020, -1, -1, 0, 1, 1, -1, -1, 1, 16000, -1, -1, -1],
+        [35011502, 1, 0, 6, 1, -1, -1, 5, 252, 0, 5000, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+    ]
+    event_master = {
+        "story_event": [[22600, 1, 20, 22600], [100115, 0, 21, 100115]],
+        "story_event_group": [
+            [226011, 22600, 11, -1, 31226011, -1, -1],
+            [101152, 100115, 2, 35011502, -1, -1, -1],
+        ],
+    }
+    char_tags = {
+        "46": {"r": 3, "a": 1, "g": 10, "ll": 0, "ev": 0, "e": [50020]},
+        "138": {"r": 2, "a": 2, "g": 10, "ll": 0, "ev": 1, "e": [50020]},
+        "287": {"r": 3, "a": 3, "g": 10, "ll": 0, "ev": 1, "e": [50020]},
+        "252": {"r": 3, "a": 0, "g": 20, "ll": 0, "ev": 1, "e": [50010]},
+    }
+    master_p = tmp_path / "sm.json"
+    ev_p = tmp_path / "em.json"
+    ct_p = tmp_path / "ct.json"
+    master_p.write_text(json.dumps(master_rows), encoding="utf-8")
+    ev_p.write_text(json.dumps(event_master), encoding="utf-8")
+    ct_p.write_text(json.dumps(char_tags), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    played: list[tuple[int, list[int]]] = []
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_INFO_PROTO:
+            pb = b"".join(
+                _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, lid) + _pf_varint(3, 0) + _pf_varint(4, 0))
+                for lid in (226011, 101152)
+            )
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_ITEMS_PROTO:
+            p0 = _pf_varint(1, 0) + _pf_bytes(3, _pf_varint(1, 46) + _pf_varint(2, 1))
+            p6 = _pf_varint(1, 6) + _pf_bytes(3, _pf_varint(1, 46) + _pf_varint(2, 1))
+            parties = _pf_varint(1, 0) + _pf_bytes(2, p0) + _pf_bytes(2, p6)
+            chars = b"".join(
+                _pf_bytes(1, _pf_varint(1, c) + _pf_varint(2, zp))
+                for c, zp in ((46, 700), (138, 2400), (287, 3000), (252, 600))
+            )
+            awaken = b"".join(
+                _pf_bytes(14, _pf_varint(1, c) + _pf_varint(2, az))
+                for c, az in ((138, 1105), (287, 7000))
+            )
+            levels = b"".join(
+                _pf_bytes(20, _pf_varint(1, c) + _pf_varint(3, lv))
+                for c, lv in ((46, 5000), (138, 1), (287, 547), (252, 1))
+            )
+            pb = chars + awaken + levels + _pf_bytes(21, parties)
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_UPDATE_PARTY_INFO:
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            sid = struct.unpack_from("<i", pl, 0)[0]
+            members = list(struct.unpack_from("<6i", pl, 5))
+            played.append((sid, members))
+            assert sid == 31226011 and 287 in members
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str("EV_ZK")
+        if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO, CMD_GET_MISSION_REWARD_BULK_PROTO):
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    st = api.get_items_state()
+    assert st["charZenkai"] == {287: 7}  # 138 is only 6* (2400 < 3000), so NOT Zenkai!
+    assert st["charLevel"] == {46: 5000, 138: 1, 287: 547, 252: 1}
+
+    creds = AccountCredentials(name="zk1", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(
+        creds,
+        api=api,
+        story_master_path=master_p,
+        event_master_path=ev_p,
+        char_tags_path=ct_p,
+        upload_template_path=real_tpl,
+        accounts_dir=tmp_path,
+    )
+    res = runner.farm_events(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+    assert res["cleared"] == 1
+    assert res["skipped_restricted"] == 1
+    assert [sid for sid, _ in played] == [31226011]  # 35011502 pre-skipped with 0 Play calls!
+    assert res["failed"] == []

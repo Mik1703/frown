@@ -1064,6 +1064,8 @@ class HeadlessApiClient:
         """Fetch live owned characters, Party 1 members/support, owned supports, and key-values."""
         owned_chars: list[int] = []
         char_zpower: dict[int, int] = {}
+        char_awaken_zpower: dict[int, int] = {}
+        char_level: dict[int, int] = {}
         owned_supports: list[int] = []
         values: dict[str, str] = {}
         parties: dict[int, dict[str, Any]] = {}
@@ -1106,6 +1108,26 @@ class HeadlessApiClient:
                             char_zpower[cid] = zpow
                         if (zpow is None or zpow >= 100) and cid not in owned_chars:
                             owned_chars.append(cid)
+                elif fn == 14 and wt == 2:
+                    # Awakening Z-Power entry: f1=charId, f2=awakeningZPower (Zenkai I..VII requires 7* >= 3000 Z-Power)
+                    cid = azp = None
+                    for sf, sw, sv in _proto_fields(val):
+                        if sf == 1 and sw == 0:
+                            cid = _to_signed32(int(sv))
+                        elif sf == 2 and sw == 0:
+                            azp = int(sv)
+                    if cid is not None and cid >= 0 and azp is not None and azp > 0:
+                        char_awaken_zpower[cid] = azp
+                elif fn == 20 and wt == 2:
+                    # Character status entry: f1=charId, f2=exp, f3=level
+                    cid = lvl = None
+                    for sf, sw, sv in _proto_fields(val):
+                        if sf == 1 and sw == 0:
+                            cid = _to_signed32(int(sv))
+                        elif sf == 3 and sw == 0:
+                            lvl = int(sv)
+                    if cid is not None and cid >= 0 and lvl is not None:
+                        char_level[cid] = lvl
                 elif fn == 15 and wt == 2:
                     # Key-Value store
                     vk = vv = None
@@ -1172,6 +1194,11 @@ class HeadlessApiClient:
             "supports": [-1, -1, -1, -1, -1, -1],
         }
         active_support = next((s for s in party.get("supports", []) if s >= 0), -1)
+        char_zenkai = {
+            cid: min(7, azp // 1000)
+            for cid, azp in char_awaken_zpower.items()
+            if azp >= 1000 and char_zpower.get(cid, 0) >= 3000
+        }
         return {
             "activePartyId": party["partyId"],
             "partyMembers": party["members"],
@@ -1179,6 +1206,8 @@ class HeadlessApiClient:
             "parties": parties,
             "ownedChars": owned_chars,
             "charZPower": char_zpower,
+            "charZenkai": char_zenkai,
+            "charLevel": char_level,
             "ownedSupports": owned_supports,
             "values": values,
         }

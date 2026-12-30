@@ -41,21 +41,21 @@ _EVENT_TAB_UNLOCK_ORDER: dict[int, int] = {
     2: 3,  # Upgrade (Equipment / Bonus Battle / Zenkai Souls)
 }
 
-# Standard DBL Limit Break star thresholds (1..14) -> minimum Z-Power (sound across HE/EX/SP/UL)
+# Standard DBL Limit Break star thresholds (1..14) -> minimum Z-Power (verified live: 6*=2400, 7*=3000, 14*=9999)
 _LIMIT_BREAK_ZPOW: dict[int, int] = {
     1: 100,
     2: 200,
     3: 600,
     4: 1000,
     5: 1400,
-    6: 1900,
-    7: 2400,
-    8: 3000,
-    9: 4000,
-    10: 5000,
-    11: 6000,
-    12: 7000,
-    13: 8000,
+    6: 2400,
+    7: 3000,
+    8: 4000,
+    9: 5000,
+    10: 6000,
+    11: 7000,
+    12: 8000,
+    13: 9000,
     14: 9999,
 }
 
@@ -1268,6 +1268,8 @@ class HeadlessRunner:
         char_tags: dict[int, dict[str, Any]],
         default_slots: list[int],
         char_zpower: dict[int, int] | None = None,
+        char_zenkai: dict[int, int] | None = None,
+        char_level: dict[int, int] | None = None,
     ) -> tuple[bool, str, list[int] | None, bool, set[int]]:
         """Evaluate IL2CPP StorySortyType rules (sorty1/2/3) against the full `ownedChars` box.
 
@@ -1340,27 +1342,49 @@ class HeadlessRunner:
             elif s in (9, 11) and p1 >= 0 and has_tags:
                 pool = [c for c in pool if p1 not in char_tags.get(c, {}).get("e", set())]
 
-        # 2. Limit Break stars (12/14/16): when zPower is known, filter to compliant units
+        # 2. Limit Break stars (12/14/16) & LevelUpper (0): filter when live stats are known
         if min_zpow > 0 and zmap:
             pool = [c for c in pool if int(zmap.get(c, 0)) >= min_zpow]
             if not pool:
                 return False, f"requires_{min_stars}_stars", None, True, set()
 
+        if char_level:
+            min_lvl = max((p1 for s, p1, _ in active_rules if s == 0 and p1 > 0), default=0)
+            if min_lvl > 0:
+                pool = [c for c in pool if int(char_level.get(c, 0)) >= min_lvl]
+                if not pool:
+                    return False, f"requires_level_{min_lvl}", None, True, set()
+
+        def _meets_zenkai(cid: int, p2: int) -> bool:
+            if not (16000 <= p2 <= 16006):
+                return True
+            if char_zenkai is None:
+                return True
+            return int(char_zenkai.get(cid, 0)) >= (p2 - 15999)
+
         # 3. Whole-party element restriction (sorty=3 OnlyElementParty — multiple sorty=3 rules are OR'd!)
-        s3_tags = [p1 for s, p1, _ in active_rules if s == 3 and p1 >= 0]
-        if s3_tags and has_tags:
-            pool = [c for c in pool if any(t in char_tags.get(c, {}).get("e", set()) for t in s3_tags)]
+        s3_rules = [(p1, p2) for s, p1, p2 in active_rules if s == 3 and p1 >= 0]
+        if s3_rules and has_tags:
+            pool = [
+                c
+                for c in pool
+                if any(p1 in char_tags.get(c, {}).get("e", set()) and _meets_zenkai(c, p2) for p1, p2 in s3_rules)
+            ]
             if not pool:
-                return False, f"missing_required_tag_{'_or_'.join(str(t) for t in s3_tags)}", None, True, set()
+                return False, f"missing_required_tag_{'_or_'.join(str(p1) for p1, _ in s3_rules)}", None, True, set()
 
         # 4. Deployed battle-member element restriction (sorty=7 OnlyElementBattle — multiple sorty=7 rules are OR'd!)
-        s7_tags = [p1 for s, p1, _ in active_rules if s == 7 and p1 >= 0]
-        if s7_tags and has_tags:
-            pool = [c for c in pool if any(t in char_tags.get(c, {}).get("e", set()) for t in s7_tags)]
+        s7_rules = [(p1, p2) for s, p1, p2 in active_rules if s == 7 and p1 >= 0]
+        if s7_rules and has_tags:
+            pool = [
+                c
+                for c in pool
+                if any(p1 in char_tags.get(c, {}).get("e", set()) and _meets_zenkai(c, p2) for p1, p2 in s7_rules)
+            ]
             if not pool:
                 return (
                     False,
-                    f"missing_required_tag_{'_or_'.join(str(t) for t in s7_tags)}",
+                    f"missing_required_tag_{'_or_'.join(str(p1) for p1, _ in s7_rules)}",
                     None,
                     whole_party_rule,
                     set(),
@@ -1370,17 +1394,25 @@ class HeadlessRunner:
         chosen: list[int] = []
         for s, p1, p2 in active_rules:
             if s == 5 and p1 >= 0:
-                if p1 not in pool:
+                if p1 not in pool or not _meets_zenkai(p1, p2):
                     return False, f"missing_required_char_{p1}", None, whole_party_rule, set()
                 if p1 not in chosen:
                     chosen.append(p1)
                 if 0 <= p2 < 16000 and p2 in pool and p2 not in chosen:
                     chosen.append(p2)
             elif s == 4 and p1 >= 0 and has_tags:
-                if not any(p1 in char_tags.get(c, {}).get("e", set()) for c in chosen):
-                    cand = next((c for c in pool if p1 in char_tags.get(c, {}).get("e", set()) and c not in chosen), None)
+                if not any(p1 in char_tags.get(c, {}).get("e", set()) and _meets_zenkai(c, p2) for c in chosen):
+                    cand = next(
+                        (
+                            c
+                            for c in pool
+                            if p1 in char_tags.get(c, {}).get("e", set()) and _meets_zenkai(c, p2) and c not in chosen
+                        ),
+                        None,
+                    )
                     if cand is None:
-                        return False, f"missing_required_tag_{p1}", None, whole_party_rule, set()
+                        lbl = f"requires_zenkai_{p2 - 15999}_tag_{p1}" if 16000 <= p2 <= 16006 else f"missing_required_tag_{p1}"
+                        return False, lbl, None, whole_party_rule, set()
                     chosen.append(cand)
             elif s == 6 and p1 >= 0 and has_tags:
                 if not any(char_tags.get(c, {}).get("g", -1) == p1 for c in chosen):
@@ -1465,6 +1497,12 @@ class HeadlessRunner:
         all_parties = dict(items_state.get("parties") or {})
         owned_chars = [int(c) for c in (items_state.get("ownedChars") or []) if int(c) >= 0]
         char_zpower: dict[int, int] = {int(k): int(v) for k, v in (items_state.get("charZPower") or {}).items()}
+        char_zenkai: dict[int, int] | None = (
+            {int(k): int(v) for k, v in items_state["charZenkai"].items()}
+            if "charZenkai" in items_state
+            else None
+        )
+        char_level: dict[int, int] = {int(k): int(v) for k, v in (items_state.get("charLevel") or {}).items()}
         char_tags = load_character_tags(self.char_tags_path)
         learned_party: dict[tuple[int, int, int], tuple[int, list[int], int]] = {}
 
@@ -1485,7 +1523,7 @@ class HeadlessRunner:
         t_start = time.perf_counter()
 
         def _refresh_roster(*, sweep_first: bool = True) -> tuple[set[int], dict[int, int]]:
-            nonlocal owned_chars, char_zpower, stages_since_claim, cleared_since_refresh
+            nonlocal owned_chars, char_zpower, char_zenkai, char_level, stages_since_claim, cleared_since_refresh
             if sweep_first and auto_claim and stages_since_claim > 0:
                 self.claim_all_rewards(permanent_only=False)
                 summary["claim_sweeps"] += 1
@@ -1493,6 +1531,9 @@ class HeadlessRunner:
             refreshed = self.api.get_items_state()
             owned_chars = [int(c) for c in (refreshed.get("ownedChars") or []) if int(c) >= 0]
             char_zpower = {int(k): int(v) for k, v in (refreshed.get("charZPower") or {}).items()}
+            if "charZenkai" in refreshed:
+                char_zenkai = {int(k): int(v) for k, v in refreshed["charZenkai"].items()}
+            char_level = {int(k): int(v) for k, v in (refreshed.get("charLevel") or {}).items()}
             cleared_since_refresh = 0
             return set(owned_chars), dict(char_zpower)
 
@@ -1548,16 +1589,16 @@ class HeadlessRunner:
                     _refresh_roster(sweep_first=True)
                     refreshed_for_restricted = True
 
-                # 3. Roster-aware pre-check & auto-party builder (checks full ownedChars box & Z-Power!)
+                # 3. Roster-aware pre-check & auto-party builder (checks ownedChars, Z-Power, Zenkai, & Level!)
                 possible, roster_reason, chosen_sally, clean_bench, eligible_set = self._build_roster_party_for_stage(
-                    row, owned_chars, char_tags, default_party[1], char_zpower
+                    row, owned_chars, char_tags, default_party[1], char_zpower, char_zenkai, char_level
                 )
                 # Refresh if a required char/tag is missing right after clearing earlier stages in this group
                 if not possible and last_cleared_grp == grp:
                     _refresh_roster(sweep_first=True)
                     last_cleared_grp = None
                     possible, roster_reason, chosen_sally, clean_bench, eligible_set = self._build_roster_party_for_stage(
-                        row, owned_chars, char_tags, default_party[1], char_zpower
+                        row, owned_chars, char_tags, default_party[1], char_zpower, char_zenkai, char_level
                     )
                 if not possible:
                     skipped_sids.add(sid)
