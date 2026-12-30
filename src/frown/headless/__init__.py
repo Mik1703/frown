@@ -20,6 +20,7 @@ from .master_sync import (
     build_master_url,
     extract_event_mission_banners,
     extract_permanent_event_banners,
+    extract_special_mission_banners,
     load_master_meta,
     sync_masters_from_cdn,
 )
@@ -41,7 +42,7 @@ from .protocol import (
     get_configured_api_version,
     save_api_version,
 )
-from .runner import SPEED_PRESETS, HeadlessRunner, load_active_event_banner_ids
+from .runner import SPEED_PRESETS, HeadlessRunner, load_active_event_banner_ids, load_active_special_banner_ids
 from .tutorial import complete_tutorial
 
 __all__ = [
@@ -72,12 +73,14 @@ __all__ = [
     "extract_bnid_code",
     "extract_event_mission_banners",
     "extract_permanent_event_banners",
+    "extract_special_mission_banners",
     "frame_packet",
     "get_configured_api_version",
     "link_bnid_account",
     "list_accounts",
     "load_account",
     "load_active_event_banner_ids",
+    "load_active_special_banner_ids",
     "load_master_meta",
     "parse_capy_payload",
     "save_account",

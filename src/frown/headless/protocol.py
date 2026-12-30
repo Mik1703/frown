@@ -1063,6 +1063,7 @@ class HeadlessApiClient:
     ) -> dict[str, Any]:
         """Fetch live owned characters, Party 1 members/support, owned supports, and key-values."""
         owned_chars: list[int] = []
+        char_zpower: dict[int, int] = {}
         owned_supports: list[int] = []
         values: dict[str, str] = {}
         parties: dict[int, dict[str, Any]] = {}
@@ -1093,15 +1094,17 @@ class HeadlessApiClient:
         if raw:
             for fn, wt, val in _proto_fields(raw):
                 if fn == 1 and wt == 2:
-                    # Character Z-Power entry: f1=charId, f2=zPower
+                    # Character Z-Power entry: f1=charId, f2=zPower (unlock requires >= 100 Z-Power)
                     cid = zpow = None
                     for sf, sw, sv in _proto_fields(val):
                         if sf == 1 and sw == 0:
                             cid = _to_signed32(int(sv))
                         elif sf == 2 and sw == 0:
                             zpow = int(sv)
-                    if cid is not None and cid >= 0 and (zpow is None or zpow > 0):
-                        if cid not in owned_chars:
+                    if cid is not None and cid >= 0:
+                        if zpow is not None:
+                            char_zpower[cid] = zpow
+                        if (zpow is None or zpow >= 100) and cid not in owned_chars:
                             owned_chars.append(cid)
                 elif fn == 15 and wt == 2:
                     # Key-Value store
@@ -1175,6 +1178,7 @@ class HeadlessApiClient:
             "partySupport": active_support,
             "parties": parties,
             "ownedChars": owned_chars,
+            "charZPower": char_zpower,
             "ownedSupports": owned_supports,
             "values": values,
         }

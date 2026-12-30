@@ -1291,7 +1291,7 @@ def test_master_sync_cdn_decode_and_incremental_update(tmp_path):
     assert len(fetched) == 4
 
     sm = json.loads((tmp_path / "story_master_dump.json").read_text(encoding="utf-8"))
-    assert sm == [[30000101, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 11, 2, -1, -1, 1]]
+    assert sm == [[30000101, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 11, 2, -1, -1, 1, -1, -1, -1, -1]]
     em = json.loads((tmp_path / "event_master_dump.json").read_text(encoding="utf-8"))
     assert em == {"story_event": [[1, 1, 20, 1]], "story_event_group": [[0, 1, 1, 30000101, -1, -1, -1]]}
     ct = json.loads((tmp_path / "character_tags_dump.json").read_text(encoding="utf-8"))
@@ -1507,3 +1507,164 @@ def test_global_ios_platform_wire_format_and_existing_account_warning(tmp_path: 
         assert not (tmp_path / "cancel_me.json").exists()
     finally:
         cli_mod._confirm = orig_confirm
+
+
+def test_event_farming_fixes_support_16110_zpow_100_sorty3_clean_bench_15020_and_pass2(tmp_path: Path):
+    from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CMD_UPDATE_PARTY_INFO
+
+    # Synthetic 21-column story master exercising all live-proven fixes:
+    # 1. 702302 (Recommended 7024, unrestricted, supEnable=0): requires Party 0's equipped support 8022 (else 16110!)
+    # 2. 30220001 (Original Series 22000, unrestricted): clears FIRST (unlocks char 614 via mission/stage drop!)
+    # 3. 30220002 (Original Series 22000, daily 1/day cap -> returns 15020) + 30220003 (sibling in same group -> MUST STILL CLEAR!)
+    # 4. 31093004 (Special 100093, s1=(3,50034) OR s2=(3,50011)): char 47 has zpow=45 (<100, unowned!), char 191 has 50011 ->
+    #    MUST ignore char 47, MUST match OR rule with 191 alone, and MUST stage CLEAN Party 7 ([191, -1...], NO 9000 bench!)
+    # 5. 35011609 (Recommended 100116, s1=(4,60759), s2=(14,14)): char 759 has 5065 < 9999 -> pre-skipped cleanly!
+    # 6. 31035010 (Special 100035, s1=(4,60614)): locked initially until char 614 unlocks during Pass 1 -> MUST clear in Pass 1/2!
+    master_rows = [
+        [702302, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [30220001, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [30220002, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [30220003, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [31093004, 1, 0, 6, -1, -1, -1, 3, 50034, 3, 50011, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [35011609, 1, 0, 6, 2, -1, -1, 4, 60759, 14, 14, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+        [31035010, 1, 0, 6, 2, -1, -1, 4, 60614, -1, -1, 0, 1, 1, -1, -1, 1, -1, -1, -1, -1],
+    ]
+    event_master = {
+        "story_event": [
+            [7024, 0, 21, 7024],
+            [22000, 1, 20, 22000],
+            [100093, 3, 21, 100093],
+            [100116, 0, 21, 100116],
+            [100035, 3, 21, 100035],
+        ],
+        "story_event_group": [
+            [702302, 7024, 1, 702302, -1, -1, -1],
+            [220001, 22000, 1, 30220001, -1, -1, -1],
+            [220002, 22000, 2, 30220002, -1, -1, -1],
+            [220003, 22000, 3, 30220003, -1, -1, -1],
+            [109304, 100093, 4, 31093004, -1, -1, -1],
+            [101169, 100116, 9, 35011609, -1, -1, -1],
+            [103510, 100035, 10, 31035010, -1, -1, -1],
+        ],
+    }
+    char_tags = {
+        "9000": {"r": 1, "a": 6, "g": 0, "ll": 0, "ev": 0, "e": [50000]},
+        "47": {"r": 2, "a": 0, "g": 5, "ll": 0, "ev": 0, "e": [50034]},
+        "191": {"r": 3, "a": 0, "g": 30, "ll": 1, "ev": 0, "e": [50011]},
+        "759": {"r": 3, "a": 1, "g": 40, "ll": 0, "ev": 1, "e": [60759]},
+        "614": {"r": 3, "a": 2, "g": 50, "ll": 0, "ev": 1, "e": [60614]},
+    }
+    master_p = tmp_path / "sm.json"
+    ev_p = tmp_path / "em.json"
+    ct_p = tmp_path / "ct.json"
+    master_p.write_text(json.dumps(master_rows), encoding="utf-8")
+    ev_p.write_text(json.dumps(event_master), encoding="utf-8")
+    ct_p.write_text(json.dumps(char_tags), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    state = {"unlocked_614": False, "party6": [-1] * 6}
+    played_order: list[int] = []
+    claim_calls: list[tuple[int, int]] = []
+
+    def handler(cid: int, pl: bytes):
+        if cid == CMD_GET_STORY_INFO_PROTO:
+            pb = b"".join(
+                _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, lid) + _pf_varint(3, 0) + _pf_varint(4, 0))
+                for lid in (101169, 103510, 109304, 702302, 220001, 220002, 220003)
+            )
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_ITEMS_PROTO:
+            # Party 0 has [9000, 191] + Support 8022! Party 6 is spare with no support.
+            p0 = (
+                _pf_varint(1, 0)
+                + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+                + _pf_bytes(3, _pf_varint(1, 191) + _pf_varint(2, 2))
+                + _pf_bytes(5, _pf_varint(1, 8022) + _pf_varint(2, 1))
+            )
+            p6 = _pf_varint(1, 6) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+            parties = _pf_varint(1, 0) + _pf_bytes(2, p0) + _pf_bytes(2, p6)
+            char_list = [(9000, 5000), (47, 45), (191, 1200), (759, 5065)]
+            if state["unlocked_614"]:
+                char_list.append((614, 1000))
+            chars = b"".join(_pf_bytes(1, _pf_varint(1, c) + _pf_varint(2, zp)) for c, zp in char_list)
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(chars + _pf_bytes(21, parties)))
+        if cid == CMD_UPDATE_PARTY_INFO:
+            # Decode party_id + 6 member charIds
+            pid = pl[0]
+            nl, pos = decode_vlong(pl, 1)
+            pos += nl
+            cnt, pos = decode_vlong(pl, pos)
+            members = []
+            for _ in range(cnt):
+                c_id, _sl = struct.unpack_from("<hB", pl, pos)
+                pos += 3
+                ec, pos = decode_vlong(pl, pos)
+                pos += ec * 8
+                members.append(c_id)
+            assert 47 not in members, "Unowned <100 Z-Power shard char 47 must never be staged!"
+            if pid == 6:
+                state["party6"] = members
+            return 0, _make_common()
+        if cid == CMD_PLAY_STORY_BATTLE:
+            sid, pid = struct.unpack_from("<iB", pl, 0)
+            members = list(struct.unpack_from("<6i", pl, 5))
+            sup_id = struct.unpack_from("<i", pl, 29)[0]
+            played_order.append(sid)
+            if sid == 30220002:
+                return 15020, b""  # Per-stage daily cap — must NOT close group 22000!
+            if sid == 702302:
+                # Bandai requires matching Party 0's equipped support 8022 even though supEnable=0!
+                if pid == 0 and sup_id != 8022:
+                    return 16110, b""
+            if sid == 31093004:
+                # Bandai enforces WHOLE-PARTY sorty=3 (50034 OR 50011): bench must contain ZERO non-matching units!
+                assert pid == 6 and sup_id == -1
+                assert 9000 not in state["party6"], f"Dirty bench {state['party6']} would fail with 15008!"
+                assert [c for c in state["party6"] if c >= 0] == [191]
+            if sid == 30220001:
+                state["unlocked_614"] = True
+            return 0, _make_common() + struct.pack("<q", 0) + encode_str(f"EV_{sid}")
+        if cid == CMD_GET_MISSION_REWARD_BULK_PROTO:
+            bid, mt, _ = struct.unpack_from("<iiq", pl, 0)
+            claim_calls.append((bid, mt))
+            return 0, _make_common() + b"\x00" * 16
+        if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO):
+            return 0, _make_common() + b"\x00" * 16
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(handler))
+    items_st = api.get_items_state()
+    # Char 47 (zpow=45 < 100) MUST NOT be in ownedChars, while charZPower tracks exact zPower!
+    assert 47 not in items_st["ownedChars"]
+    assert items_st["charZPower"][47] == 45 and items_st["charZPower"][759] == 5065
+
+    creds = AccountCredentials(name="evfix", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(
+        creds,
+        api=api,
+        story_master_path=master_p,
+        event_master_path=ev_p,
+        char_tags_path=ct_p,
+        upload_template_path=real_tpl,
+        accounts_dir=tmp_path,
+    )
+
+    disc = runner.discover_live_events(only_incomplete=True)
+    order = [x["storyId"] for x in disc["playable"]]
+    # Unlock-first ordering: unrestricted Original Series (22000) & Recommended (7024) BEFORE restricted stages!
+    assert order.index(30220001) < order.index(702302)
+    assert order.index(702302) < order.index(31093004)
+    assert order.index(702302) < order.index(31035010)
+
+    res = runner.farm_events(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0)
+    assert res["cleared"] == 5  # 30220001, 30220003 (despite 30220002=15020!), 702302 (sup=8022!), 31093004 (clean Party7!), 31035010 (unlocked 614!)
+    assert res["skipped_restricted"] == 2  # ONLY 30220002 (15020) and 35011609 (14★ = 9999 > 5065)
+    assert 35011609 not in played_order  # 0 wasted Play calls for 14★ unit below 9999 Z-Power!
+    assert 30220003 in played_order  # sibling in group 22000 was NOT closed by 15020!
+    assert 702302 in played_order and 31093004 in played_order and 31035010 in played_order
+    assert (5010, 6) in claim_calls  # Story Special Missions (mt=6, banner=5010) auto-swept!
+    assert res["failed"] == []

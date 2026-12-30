@@ -33,6 +33,37 @@ EVENT_TAB_LABELS: dict[int, str] = {
     3: "Special",
 }
 
+# Optimal unlock-first tab priority: F2P character-granting events before Upgrade/resource events
+_EVENT_TAB_UNLOCK_ORDER: dict[int, int] = {
+    1: 0,  # Original Series (grants F2P characters & Z-Power)
+    0: 1,  # Recommended (grants F2P campaign characters & Z-Power)
+    3: 2,  # Special (grants F2P characters & trial rewards)
+    2: 3,  # Upgrade (Equipment / Bonus Battle / Zenkai Souls)
+}
+
+# Standard DBL Limit Break star thresholds (1..14) -> minimum Z-Power (sound across HE/EX/SP/UL)
+_LIMIT_BREAK_ZPOW: dict[int, int] = {
+    1: 100,
+    2: 200,
+    3: 600,
+    4: 1000,
+    5: 1400,
+    6: 1900,
+    7: 2400,
+    8: 3000,
+    9: 4000,
+    10: 5000,
+    11: 6000,
+    12: 7000,
+    13: 8000,
+    14: 9999,
+}
+
+# Default fallback unlocked Special-tab (mt=6) banners + Story Special Missions (5010)
+_DEFAULT_SPECIAL_BANNERS: tuple[int, ...] = (
+    900, 1005, 1267, 3500, 5010, 15001, 24800, 29400, 58001, 100035, 101003, 2302152, 2406263, 2607296,
+)
+
 # Grounded in live Phase 1 speed-ceiling benchmark (0.41s dialogue, 1.1-1.4s normal at delay=0.0s)
 SPEED_PRESETS: dict[str, dict[str, float]] = {
     "safe": {"battle_delay": 0.8, "inter_stage_delay": 0.4},
@@ -184,6 +215,51 @@ def load_active_event_banner_ids(
         if active:
             return sorted(set(active))
     return load_permanent_event_banner_ids(path)
+
+
+def load_active_special_banner_ids(
+    path: Path | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[int]:
+    """Return active free Special-tab (mission_type=6) banners plus Story Special Missions (5010)."""
+    p = path or DEFAULT_PERM_BANNERS
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("special_banners"), list):
+            cur = now.astimezone(_JST) if now is not None else datetime.now(_JST)
+            active: list[int] = []
+            for entry in data["special_banners"]:
+                if not isinstance(entry, dict) or "id" not in entry:
+                    continue
+                bid = int(entry["id"])
+                if entry.get("permanent"):
+                    active.append(bid)
+                    continue
+                ds = _parse_jst_date(entry.get("start"))
+                de = _parse_jst_date(entry.get("end"))
+                if ds is not None and de is not None and ds <= cur <= de:
+                    active.append(bid)
+            if active:
+                return sorted(set(active))
+    return list(_DEFAULT_SPECIAL_BANNERS)
+
+
+def _party_equipped_support(
+    pid: int,
+    default_party: tuple[int, list[int], int],
+    all_parties: dict[int, dict[str, Any]],
+) -> int:
+    """Return the actual support leader equipped on `pid` (matching Bandai's PlayStoryBattle validation)."""
+    if int(pid) == int(default_party[0]):
+        return int(default_party[2])
+    pinfo = all_parties.get(int(pid))
+    if isinstance(pinfo, dict):
+        return next((int(s) for s in (pinfo.get("supports") or []) if int(s) >= 0), -1)
+    return -1
 
 
 class HeadlessRunner:
@@ -423,12 +499,25 @@ class HeadlessRunner:
                 if r_extra.get("ok"):
                     missions[mt] = max(missions.get(mt, 0), r_extra.get("resultBytes", 0))
 
+        # Banner-grouped Special-tab missions (mission_type=6, e.g. Story Special Missions 5010 & free Special banners)
+        special_banners: dict[int, int] = {}
+        special_ids = (
+            load_active_special_banner_ids(self.perm_banners_path)
+            if sweep_temp_banners
+            else [5010]
+        )
+        for sbid in special_ids:
+            sres = self.api.claim_mission_bulk(sbid, 6)
+            special_banners[sbid] = sres.get("resultBytes", 0) if sres.get("ok") else 0
+
         presents = self.claim_all_presents()
         out: dict[str, Any] = {"missions": missions, "presents": presents}
         if event_banners:
             out["event_banners"] = event_banners
             if permanent_only and not include_events:
                 out["permanent_event_banners"] = event_banners
+        if special_banners:
+            out["special_banners"] = special_banners
         return out
 
     def _candidate_parties(
@@ -453,7 +542,10 @@ class HeadlessRunner:
         bel = int(row.get("bel", -1))
         s1 = int(row.get("sorty1", -1))
         s1p1 = int(row.get("sorty1Param1", -1))
-        eff_sup = def_sup if int(row.get("supEnable", 0)) != 0 else -1
+        # Bandai validates support_leader_id against the party's actual equipped support even when
+        # supEnable == 0 (mismatch returns status=16110). Always try the party's equipped support
+        # first and keep -1 as an explicit fallback.
+        eff_sup = int(def_sup)
         key = (bel, s1, s1p1)
 
         members_3 = build_party_from_slots(full_slots, size=3)
@@ -475,7 +567,7 @@ class HeadlessRunner:
                 pslots = list(pinfo.get("members") or [])
                 if cid in pslots:
                     psups = list(pinfo.get("supports") or [])
-                    psup = next((s for s in psups if s >= 0), -1) if int(row.get("supEnable", 0)) != 0 else -1
+                    psup = next((int(s) for s in psups if int(s) >= 0), -1)
                     return (int(pid), pslots, psup)
             return None
 
@@ -539,14 +631,19 @@ class HeadlessRunner:
 
         if bel == 1:
             cands.append(("bel1_lead", def_pid, [members_3[0], -1, -1, -1, -1, -1], eff_sup, True))
+            if eff_sup != -1:
+                cands.append(("bel1_lead_nosup", def_pid, [members_3[0], -1, -1, -1, -1, -1], -1, True))
             cands.append(("bel1_excl", def_pid, excl_1, eff_sup, True))
         elif bel == 2:
             cands.append(("bel2_lead", def_pid, [members_3[0], members_3[1], -1, -1, -1, -1], eff_sup, True))
+            if eff_sup != -1:
+                cands.append(("bel2_lead_nosup", def_pid, [members_3[0], members_3[1], -1, -1, -1, -1], -1, True))
             cands.append(("bel2_lead1", def_pid, [members_3[0], -1, -1, -1, -1, -1], eff_sup, True))
             cands.append(("bel2_excl", def_pid, excl_2, eff_sup, True))
         elif bel == 0:
             cands.append(("bel0_fixed", def_pid, [-1, -1, -1, -1, -1, -1], -1, True))
-            cands.append(("bel0_fixed_sup", def_pid, [-1, -1, -1, -1, -1, -1], eff_sup, True))
+            if eff_sup != -1:
+                cands.append(("bel0_fixed_sup", def_pid, [-1, -1, -1, -1, -1, -1], eff_sup, True))
         else:
             cands.append(("default", def_pid, members_3, eff_sup, True))
             if eff_sup != -1:
@@ -1047,8 +1144,12 @@ class HeadlessRunner:
                         "bel": int(r[4]),
                         "sorty1": int(r[7]),
                         "sorty1Param1": int(r[8]),
+                        "sorty1Param2": int(r[17]) if len(r) > 17 else -1,
                         "sorty2": int(r[9]),
                         "sorty2Param1": int(r[10]),
+                        "sorty2Param2": int(r[18]) if len(r) > 18 else -1,
+                        "sorty3": int(r[19]) if len(r) > 19 else -1,
+                        "sorty3Param1": int(r[20]) if len(r) > 20 else -1,
                         "supEnable": int(r[11]),
                         "challengeMask": chal_mask,
                         "challengeCount": int(r[13]),
@@ -1063,7 +1164,11 @@ class HeadlessRunner:
                     }
                 )
 
-        # Topological ordering within unlocked stages so intra-event chains (e.g. 580001010 -> 580002010, Normal -> Hard) run in order
+        # Optimal unlock-first topological ordering:
+        #   1. Unlocked stages before key/ticket-locked groups (unlockStatus in (2, 3))
+        #   2. Unrestricted stages before roster-restricted stages (earns F2P units & Z-Power first!)
+        #   3. F2P-granting tabs (Original Series -> Recommended -> Special) before Upgrade
+        #   4. Intra-event prerequisite dependencies always respected via DFS (_visit)
         unlocked_all = [x for x in resolved_rows if not x["missingMainPrereqs"]]
         locked_by_story = [x for x in resolved_rows if x["missingMainPrereqs"]]
 
@@ -1081,7 +1186,17 @@ class HeadlessRunner:
                     _visit(dep)
             ordered.append(node)
 
-        for node in sorted(unlocked_all, key=lambda x: (x["tabId"] if x["tabId"] is not None else 99, x["group"], x["storyId"])):
+        def _order_key(x: dict[str, Any]) -> tuple[int, int, int, int, int]:
+            key_locked = 1 if int(x.get("unlockStatus") or 0) in (2, 3) else 0
+            restricted = (
+                1
+                if (int(x["sorty1"]) != -1 or int(x["sorty2"]) != -1 or int(x.get("sorty3", -1)) != -1)
+                else 0
+            )
+            tab_rank = _EVENT_TAB_UNLOCK_ORDER.get(x["tabId"], 99) if x["tabId"] is not None else 99
+            return (key_locked, restricted, tab_rank, int(x["group"]), int(x["storyId"]))
+
+        for node in sorted(unlocked_all, key=_order_key):
             _visit(node["storyId"])
 
         playable = [x for x in ordered if (x["needsClear"] if only_incomplete else True)]
@@ -1152,70 +1267,132 @@ class HeadlessRunner:
         owned_chars: list[int],
         char_tags: dict[int, dict[str, Any]],
         default_slots: list[int],
-    ) -> tuple[bool, str, list[int] | None]:
-        """Evaluate stage sorty1/sorty2 rules against the full `ownedChars` box.
+        char_zpower: dict[int, int] | None = None,
+    ) -> tuple[bool, str, list[int] | None, bool, set[int]]:
+        """Evaluate IL2CPP StorySortyType rules (sorty1/2/3) against the full `ownedChars` box.
 
-        Returns `(possible, reason, chosen_sally_ids)`:
-          - `possible=False`: account genuinely lacks a required character or tag in `ownedChars`.
+        Exact IL2CPP `eStoryCondition` / `StorySortyType` semantics (live-verified):
+          - `0`  (`LevelUpper`): all party members Level >= param1 (requires clean bench)
+          - `3`  (`OnlyElementParty`): ALL party members (bench included!) must match element param1;
+                                       multiple `sorty=3` rules on one stage are OR'd (e.g. 30502005, 31093004)
+          - `4`  (`OneOrMoreElementParty`): AT LEAST ONE party member must match element param1
+          - `5`  (`CharacterBattle`): exact charId == param1 (and param2 if a second charId)
+          - `6`  (`OneOrMoreCharacterGroupParty`): AT LEAST ONE party member has character_group_id == param1
+          - `7`  (`OnlyElementBattle`): ALL deployed battle members must match element param1 (multiple `7`s OR'd)
+          - `8`  (`BanCharacterParty`) / `9` (`BanElementParty`): banned from ENTIRE party (clean bench)
+          - `10` (`BanCharacterBattle`) / `11` (`BanElementBattle`): banned from deployed battle members
+          - `12 / 14 / 16` (`RankUpper1/2/3`): Limit Break stars >= param1 (clean bench)
+
+        Returns `(possible, reason, chosen_sally_ids, clean_bench, eligible_pool_set)`:
+          - `possible=False`: account genuinely lacks a required character, tag, or star level.
           - `possible=True, chosen_sally_ids=None`: dialogue / guest-only or no roster restriction.
           - `possible=True, chosen_sally_ids=[c1, ...]`: valid 1-3 character deployment built from owned units.
+          - `clean_bench=True`: whole-party rule active — spare Party 7 must NOT be padded with default_slots!
         """
         if int(row.get("battleType", 1)) == 0 or int(row.get("bel", -1)) == 0:
-            return True, "ok", None
+            return True, "ok", None, False, set()
 
         rules = [
-            (int(row.get("sorty1", -1)), int(row.get("sorty1Param1", -1))),
-            (int(row.get("sorty2", -1)), int(row.get("sorty2Param1", -1))),
+            (int(row.get("sorty1", -1)), int(row.get("sorty1Param1", -1)), int(row.get("sorty1Param2", -1))),
+            (int(row.get("sorty2", -1)), int(row.get("sorty2Param1", -1)), int(row.get("sorty2Param2", -1))),
+            (int(row.get("sorty3", -1)), int(row.get("sorty3Param1", -1)), -1),
         ]
-        active_rules = [(s, p) for s, p in rules if s != -1]
+        active_rules = [(s, p1, p2) for s, p1, p2 in rules if s != -1]
         if not active_rules or not owned_chars:
-            return True, "ok", None
+            return True, "ok", None, False, set()
 
-        # Prioritize characters already in Party 1 (usually Lv 5,000), then remaining owned units
-        ordered_owned: list[int] = []
-        seen: set[int] = set()
-        for c in list(default_slots) + list(owned_chars):
-            ci = int(c)
-            if ci >= 0 and ci not in seen and ci in owned_chars:
-                seen.add(ci)
-                ordered_owned.append(ci)
+        zmap = char_zpower or {}
+        min_stars = max((p1 for s, p1, _ in active_rules if s in (12, 14, 16) and p1 > 0), default=0)
+        min_zpow = _LIMIT_BREAK_ZPOW.get(min_stars, 0)
+        whole_party_rule = any(s in (0, 3, 8, 9, 12, 14, 16) for s, _, _ in active_rules)
+
+        # Build prioritized owned list:
+        #   - When Limit Break stars are required and zPower is known, highest-Z-Power units first.
+        #   - Otherwise Party 1 members first (highest level), then remaining owned units (highest Z-Power first).
+        owned_set = {int(c) for c in owned_chars if int(c) >= 0}
+        default_rank = {int(c): i for i, c in enumerate(default_slots) if int(c) >= 0}
+        if min_zpow > 0 and zmap:
+            ordered_owned = sorted(
+                owned_set,
+                key=lambda c: (-int(zmap.get(c, 0)), default_rank.get(c, 999), c),
+            )
+        else:
+            ordered_owned = []
+            seen_o: set[int] = set()
+            for c in default_slots:
+                ci = int(c)
+                if ci >= 0 and ci in owned_set and ci not in seen_o:
+                    seen_o.add(ci)
+                    ordered_owned.append(ci)
+            rest = sorted(
+                (c for c in owned_set if c not in seen_o),
+                key=lambda c: (-int(zmap.get(c, 0)), c),
+            )
+            ordered_owned.extend(rest)
 
         pool = list(ordered_owned)
         has_tags = bool(char_tags)
 
-        # 1. Exclusions: sorty=10 (exclude charId), sorty=11 (exclude element_id)
-        for s, p in active_rules:
-            if s == 10 and p >= 0:
-                pool = [c for c in pool if c != p]
-            elif s == 11 and p >= 0 and has_tags:
-                pool = [c for c in pool if p not in char_tags.get(c, {}).get("e", set())]
+        # 1. Exclusions: party-wide (8=char, 9=element) and battle-member (10=char, 11=element)
+        for s, p1, _ in active_rules:
+            if s in (8, 10) and p1 >= 0:
+                pool = [c for c in pool if c != p1]
+            elif s in (9, 11) and p1 >= 0 and has_tags:
+                pool = [c for c in pool if p1 not in char_tags.get(c, {}).get("e", set())]
 
-        # 2. All-deployed must match tag: sorty=4 or sorty=7 (element_id)
-        for s, p in active_rules:
-            if s in (4, 7) and p >= 0 and has_tags:
-                pool = [c for c in pool if p in char_tags.get(c, {}).get("e", set())]
-                if not pool:
-                    return False, f"missing_required_tag_{p}", None
+        # 2. Limit Break stars (12/14/16): when zPower is known, filter to compliant units
+        if min_zpow > 0 and zmap:
+            pool = [c for c in pool if int(zmap.get(c, 0)) >= min_zpow]
+            if not pool:
+                return False, f"requires_{min_stars}_stars", None, True, set()
 
-        # 3. Must-include units: sorty=5 (exact charId), sorty=3 (at least 1 with element_id)
+        # 3. Whole-party element restriction (sorty=3 OnlyElementParty — multiple sorty=3 rules are OR'd!)
+        s3_tags = [p1 for s, p1, _ in active_rules if s == 3 and p1 >= 0]
+        if s3_tags and has_tags:
+            pool = [c for c in pool if any(t in char_tags.get(c, {}).get("e", set()) for t in s3_tags)]
+            if not pool:
+                return False, f"missing_required_tag_{'_or_'.join(str(t) for t in s3_tags)}", None, True, set()
+
+        # 4. Deployed battle-member element restriction (sorty=7 OnlyElementBattle — multiple sorty=7 rules are OR'd!)
+        s7_tags = [p1 for s, p1, _ in active_rules if s == 7 and p1 >= 0]
+        if s7_tags and has_tags:
+            pool = [c for c in pool if any(t in char_tags.get(c, {}).get("e", set()) for t in s7_tags)]
+            if not pool:
+                return (
+                    False,
+                    f"missing_required_tag_{'_or_'.join(str(t) for t in s7_tags)}",
+                    None,
+                    whole_party_rule,
+                    set(),
+                )
+
+        # 5. Must-include units: sorty=5 (exact charId), sorty=4 (OneOrMoreElementParty), sorty=6 (char group)
         chosen: list[int] = []
-        for s, p in active_rules:
-            if s == 5 and p >= 0:
-                if p not in pool:
-                    return False, f"missing_required_char_{p}", None
-                if p not in chosen:
-                    chosen.append(p)
-            elif s == 3 and p >= 0 and has_tags:
-                if not any(p in char_tags.get(c, {}).get("e", set()) for c in chosen):
-                    cand = next((c for c in pool if p in char_tags.get(c, {}).get("e", set()) and c not in chosen), None)
+        for s, p1, p2 in active_rules:
+            if s == 5 and p1 >= 0:
+                if p1 not in pool:
+                    return False, f"missing_required_char_{p1}", None, whole_party_rule, set()
+                if p1 not in chosen:
+                    chosen.append(p1)
+                if 0 <= p2 < 16000 and p2 in pool and p2 not in chosen:
+                    chosen.append(p2)
+            elif s == 4 and p1 >= 0 and has_tags:
+                if not any(p1 in char_tags.get(c, {}).get("e", set()) for c in chosen):
+                    cand = next((c for c in pool if p1 in char_tags.get(c, {}).get("e", set()) and c not in chosen), None)
                     if cand is None:
-                        return False, f"missing_required_tag_{p}", None
+                        return False, f"missing_required_tag_{p1}", None, whole_party_rule, set()
+                    chosen.append(cand)
+            elif s == 6 and p1 >= 0 and has_tags:
+                if not any(char_tags.get(c, {}).get("g", -1) == p1 for c in chosen):
+                    cand = next((c for c in pool if char_tags.get(c, {}).get("g", -1) == p1 and c not in chosen), None)
+                    if cand is None:
+                        return False, f"missing_required_group_{p1}", None, whole_party_rule, set()
                     chosen.append(cand)
 
         bel = int(row.get("bel", -1))
         max_size = bel if bel in (1, 2) else 3
         if len(chosen) > max_size:
-            return False, "restriction_exceeds_bel", None
+            return False, "restriction_exceeds_bel", None, whole_party_rule, set()
 
         for c in pool:
             if len(chosen) >= max_size:
@@ -1224,8 +1401,8 @@ class HeadlessRunner:
                 chosen.append(c)
 
         if not chosen:
-            return False, "no_eligible_units", None
-        return True, "ok", chosen
+            return False, "no_eligible_units", None, whole_party_rule, set()
+        return True, "ok", chosen, whole_party_rule, set(pool)
 
     def farm_events(
         self,
@@ -1240,7 +1417,7 @@ class HeadlessRunner:
         max_stages: int | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Farm all unlocked live Event Story stages safely (roster-aware party staging, Story-prereq & 0-CC guards)."""
+        """Farm all unlocked live Event Story stages safely (unlock-first order, clean-bench staging, Pass-2 re-check, 0-CC guard)."""
         preset = SPEED_PRESETS.get(speed, SPEED_PRESETS["safe"])
         b_delay = preset["battle_delay"] if battle_delay is None else float(battle_delay)
         s_delay = preset["inter_stage_delay"] if inter_stage_delay is None else float(inter_stage_delay)
@@ -1287,6 +1464,7 @@ class HeadlessRunner:
         )
         all_parties = dict(items_state.get("parties") or {})
         owned_chars = [int(c) for c in (items_state.get("ownedChars") or []) if int(c) >= 0]
+        char_zpower: dict[int, int] = {int(k): int(v) for k, v in (items_state.get("charZPower") or {}).items()}
         char_tags = load_character_tags(self.char_tags_path)
         learned_party: dict[tuple[int, int, int], tuple[int, list[int], int]] = {}
 
@@ -1298,222 +1476,283 @@ class HeadlessRunner:
         closed_groups: dict[int, str] = {}
         skipped_sids: set[int] = set()
         skipped_reasons: dict[int, str] = {}
+        roster_skipped_rows: list[dict[str, Any]] = []
         last_cleared_grp: int | None = None
+        cleared_since_refresh = 0
+        refreshed_for_restricted = False
 
         stages_since_claim = 0
         t_start = time.perf_counter()
 
-        for idx, row in enumerate(stages):
-            sid = int(row["storyId"])
-            grp = int(row["group"])
+        def _refresh_roster(*, sweep_first: bool = True) -> tuple[set[int], dict[int, int]]:
+            nonlocal owned_chars, char_zpower, stages_since_claim, cleared_since_refresh
+            if sweep_first and auto_claim and stages_since_claim > 0:
+                self.claim_all_rewards(permanent_only=False)
+                summary["claim_sweeps"] += 1
+                stages_since_claim = 0
+            refreshed = self.api.get_items_state()
+            owned_chars = [int(c) for c in (refreshed.get("ownedChars") or []) if int(c) >= 0]
+            char_zpower = {int(k): int(v) for k, v in (refreshed.get("charZPower") or {}).items()}
+            cleared_since_refresh = 0
+            return set(owned_chars), dict(char_zpower)
 
-            def _emit_skip() -> None:
-                if on_progress:
+        def _run_stage_batch(batch: list[dict[str, Any]], *, is_pass2: bool = False) -> None:
+            nonlocal last_staged_slots, last_cleared_grp, cleared_since_refresh, refreshed_for_restricted, stages_since_claim
+
+            for idx, row in enumerate(batch):
+                sid = int(row["storyId"])
+                grp = int(row["group"])
+                is_restricted = (
+                    int(row.get("sorty1", -1)) != -1
+                    or int(row.get("sorty2", -1)) != -1
+                    or int(row.get("sorty3", -1)) != -1
+                )
+
+                def _emit_skip() -> None:
+                    if on_progress and not is_pass2:
+                        on_progress(
+                            {
+                                "idx": idx + 1,
+                                "total": len(batch),
+                                "id": sid,
+                                "group": grp,
+                                "label": row["groupLabel"],
+                                "ok": False,
+                                "skipped": True,
+                                "cleared": summary["cleared"],
+                                "skipped_restricted": summary["skipped_restricted"],
+                                "claim_sweeps": summary["claim_sweeps"],
+                            }
+                        )
+
+                # 1. Whole group closed / key-gated
+                if grp in closed_groups:
+                    skipped_sids.add(sid)
+                    if not is_pass2:
+                        summary["skipped_restricted"] += 1
+                    _emit_skip()
+                    continue
+
+                # 2. Direct intra-event prerequisite stage was skipped (cannot enter chained stage)
+                if any(dep in skipped_sids for dep in (row.get("eventPrereqs") or [])):
+                    skipped_sids.add(sid)
+                    if not is_pass2:
+                        roster_skipped_rows.append(row)
+                        summary["skipped_restricted"] += 1
+                    _emit_skip()
+                    continue
+
+                # Transition from unrestricted F2P events -> restricted phase: sweep rewards & refresh box ONCE
+                # so every F2P character/Z-Power dropped during unrestricted farming is immediately usable!
+                if is_restricted and not refreshed_for_restricted and cleared_since_refresh > 0:
+                    _refresh_roster(sweep_first=True)
+                    refreshed_for_restricted = True
+
+                # 3. Roster-aware pre-check & auto-party builder (checks full ownedChars box & Z-Power!)
+                possible, roster_reason, chosen_sally, clean_bench, eligible_set = self._build_roster_party_for_stage(
+                    row, owned_chars, char_tags, default_party[1], char_zpower
+                )
+                # Refresh if a required char/tag is missing right after clearing earlier stages in this group
+                if not possible and last_cleared_grp == grp:
+                    _refresh_roster(sweep_first=True)
+                    last_cleared_grp = None
+                    possible, roster_reason, chosen_sally, clean_bench, eligible_set = self._build_roster_party_for_stage(
+                        row, owned_chars, char_tags, default_party[1], char_zpower
+                    )
+                if not possible:
+                    skipped_sids.add(sid)
+                    skipped_reasons.setdefault(grp, roster_reason)
+                    if not is_pass2:
+                        roster_skipped_rows.append(row)
+                        summary["skipped_restricted"] += 1
+                    _emit_skip()
+                    continue
+
+                chal_mask = int(row.get("challengeMask") or 0)
+                bel_key = (int(row.get("bel", -1)), int(row.get("sorty1", -1)), int(row.get("sorty1Param1", -1)))
+                cands = self._candidate_parties(row, default_party, all_parties, learned_party)
+
+                # If roster builder chose specific units for a restricted stage, prioritize them (staging into spare party if needed)
+                if chosen_sally:
+                    deploy_6 = (chosen_sally + [-1] * 6)[:6]
+
+                    def _party_compliant(pslots: list[int]) -> bool:
+                        if not all(c in pslots for c in chosen_sally):
+                            return False
+                        if clean_bench and eligible_set:
+                            return all(int(c) in eligible_set for c in pslots if int(c) >= 0)
+                        return True
+
+                    matched_pid: int | None = None
+                    if _party_compliant(default_party[1]):
+                        matched_pid = default_party[0]
+                    else:
+                        for pid, pinfo in sorted(all_parties.items()):
+                            pslots = list(pinfo.get("members") or [])
+                            if _party_compliant(pslots):
+                                matched_pid = int(pid)
+                                break
+
+                    if matched_pid is None and hasattr(self.api, "update_party_info"):
+                        if clean_bench:
+                            # Whole-party rule (e.g. sorty=3 OnlyElementParty, 0 LevelUpper, 8/9 Ban, 12/14/16 Stars):
+                            # NEVER pollute bench with non-compliant default_party units!
+                            staged_6 = (chosen_sally + [-1] * 6)[:6]
+                        else:
+                            bench = [c for c in default_party[1] if c >= 0 and c not in chosen_sally]
+                            staged_6 = (chosen_sally + bench + [-1] * 6)[:6]
+                        if staged_6 != last_staged_slots:
+                            try:
+                                up = self.api.update_party_info(
+                                    staged_6, party_id=spare_pid, party_name=f"Party{spare_pid + 1}"
+                                )
+                                if up.get("ok"):
+                                    last_staged_slots = staged_6
+                                    all_parties[spare_pid] = {
+                                        "partyId": spare_pid,
+                                        "partyName": f"Party{spare_pid + 1}",
+                                        "members": staged_6,
+                                        "supports": [-1] * 6,
+                                    }
+                                    matched_pid = spare_pid
+                            except Exception:
+                                matched_pid = None
+                        else:
+                            matched_pid = spare_pid
+
+                    if matched_pid is not None:
+                        matched_sup = _party_equipped_support(matched_pid, default_party, all_parties)
+                        extra_roster: list[tuple[str, int, list[int], int, bool]] = [
+                            ("roster_auto", matched_pid, deploy_6, matched_sup, True)
+                        ]
+                        # Stages with a guest/NPC ally (e.g. bel=2 on 30294003) reject 2 player fighters with
+                        # status=15017 and require deploying only the single required character.
+                        if len(chosen_sally) > 1:
+                            solo_6 = [chosen_sally[0], -1, -1, -1, -1, -1]
+                            extra_roster.append(("roster_auto_solo", matched_pid, solo_6, matched_sup, True))
+                        if matched_sup != -1:
+                            extra_roster.append(("roster_auto_nosup", matched_pid, deploy_6, -1, True))
+                        elif default_party[2] != -1 and matched_pid == default_party[0]:
+                            extra_roster.append(("roster_auto_sup", matched_pid, deploy_6, default_party[2], True))
+                        seen_keys = {(c[1], tuple(c[2]), c[3], c[4]) for c in extra_roster}
+                        cands = extra_roster + [c for c in cands if (c[1], tuple(c[2]), c[3], c[4]) not in seen_keys]
+
+                stage_res: dict[str, Any] = {"ok": False, "status": -1}
+                first_fail: dict[str, Any] | None = None
+
+                for _label, pid, members, sup, needs_up in cands:
+                    try:
+                        res = self.api.clear_story_stage(
+                            sid,
+                            party_id=pid,
+                            members=members,
+                            support_leader_id=sup,
+                            upload_template=upload_tpl if needs_up else None,
+                            challenge_mask=chal_mask if needs_up else 0,
+                            battle_delay=b_delay if needs_up else min(b_delay, 0.1),
+                        )
+                    except (EOFError, OSError):
+                        self.reconnect()
+                        res = self.api.clear_story_stage(
+                            sid,
+                            party_id=pid,
+                            members=members,
+                            support_leader_id=sup,
+                            upload_template=upload_tpl if needs_up else None,
+                            challenge_mask=chal_mask if needs_up else 0,
+                            battle_delay=b_delay if needs_up else min(b_delay, 0.1),
+                        )
+                    stage_res = res
+                    if res.get("ok"):
+                        if bel_key != (-1, -1, -1) and needs_up and not clean_bench:
+                            learned_party[bel_key] = (pid, members, sup)
+                        break
+                    if first_fail is None:
+                        first_fail = res
+                    st_code = res.get("status")
+                    if st_code in STAMINA_EMPTY_STATUSES:
+                        summary["status"] = "stamina_empty"
+                        summary["stopped_at"] = sid
+                        break
+                    # Fast-exit candidate loop on event closed / key required / limit-gated / prereq locked
+                    if st_code in (15006, 15019, 15020, 15024, 30300):
+                        break
+
+                if not stage_res.get("ok") and first_fail is not None:
+                    stage_res = first_fail
+
+                summary["ran"] += 1
+                st_code = stage_res.get("status")
+                if stage_res.get("ok"):
+                    summary["cleared"] += 1
+                    if is_pass2 and summary["skipped_restricted"] > 0:
+                        summary["skipped_restricted"] -= 1
+                    skipped_sids.discard(sid)
+                    last_cleared_grp = grp
+                    cleared_since_refresh += 1
+                elif summary["status"] == "stamina_empty":
+                    pass
+                elif st_code in EVENT_SKIP_STATUSES:
+                    reason = f"{EVENT_SKIP_STATUSES[st_code]} (status={st_code})"
+                    skipped_sids.add(sid)
+                    skipped_reasons.setdefault(grp, reason)
+                    # Only close the whole group on closed/key-locked; NEVER on per-stage 15020 daily cap!
+                    if st_code in (15006, 15019, 30300):
+                        closed_groups[grp] = reason
+                    if not is_pass2:
+                        summary["skipped_restricted"] += 1
+                else:
+                    summary["failed"].append({"id": sid, "group": grp, "status": st_code, "stage": stage_res.get("stage")})
+
+                if on_progress and not is_pass2:
                     on_progress(
                         {
                             "idx": idx + 1,
-                            "total": len(stages),
+                            "total": len(batch),
                             "id": sid,
                             "group": grp,
                             "label": row["groupLabel"],
-                            "ok": False,
-                            "skipped": True,
+                            "ok": stage_res.get("ok"),
+                            "skipped": sid in skipped_sids,
+                            "status": st_code,
+                            "elapsed_s": stage_res.get("elapsed_s"),
                             "cleared": summary["cleared"],
                             "skipped_restricted": summary["skipped_restricted"],
                             "claim_sweeps": summary["claim_sweeps"],
                         }
                     )
 
-            # 1. Whole group closed / key-gated / daily-limit-exhausted
-            if grp in closed_groups:
-                skipped_sids.add(sid)
-                summary["skipped_restricted"] += 1
-                _emit_skip()
-                continue
-
-            # 2. Direct intra-event prerequisite stage was skipped (cannot enter chained stage)
-            if any(dep in skipped_sids for dep in (row.get("eventPrereqs") or [])):
-                skipped_sids.add(sid)
-                summary["skipped_restricted"] += 1
-                _emit_skip()
-                continue
-
-            # 3. Roster-aware pre-check & auto-party builder (checks full ownedChars box!)
-            possible, roster_reason, chosen_sally = self._build_roster_party_for_stage(
-                row, owned_chars, char_tags, default_party[1]
-            )
-            # Only sweep & refresh ownedChars if a required char/tag is ACTUALLY missing right after clearing
-            # earlier stages in this group (e.g. an F2P Event character just dropped from mission/stage rewards!).
-            if not possible and last_cleared_grp == grp:
-                if auto_claim and stages_since_claim > 0:
-                    self.claim_all_rewards(permanent_only=False)
-                    summary["claim_sweeps"] += 1
-                    stages_since_claim = 0
-                refreshed = self.api.get_items_state()
-                owned_chars = [int(c) for c in (refreshed.get("ownedChars") or []) if int(c) >= 0]
-                last_cleared_grp = None
-                possible, roster_reason, chosen_sally = self._build_roster_party_for_stage(
-                    row, owned_chars, char_tags, default_party[1]
-                )
-            if not possible:
-                skipped_sids.add(sid)
-                skipped_reasons.setdefault(grp, roster_reason)
-                summary["skipped_restricted"] += 1
-                _emit_skip()
-                continue
-
-            chal_mask = int(row.get("challengeMask") or 0)
-            bel_key = (int(row.get("bel", -1)), int(row.get("sorty1", -1)), int(row.get("sorty1Param1", -1)))
-            cands = self._candidate_parties(row, default_party, all_parties, learned_party)
-
-            # If roster builder chose specific units for a restricted stage, prioritize them (staging into spare party if needed)
-            if chosen_sally:
-                eff_sup = default_party[2] if int(row.get("supEnable", 0)) != 0 else -1
-                deploy_6 = (chosen_sally + [-1] * 6)[:6]
-                # Check if an existing saved party already contains all chosen units
-                matched_pid: int | None = None
-                if all(c in default_party[1] for c in chosen_sally):
-                    matched_pid = default_party[0]
-                else:
-                    for pid, pinfo in sorted(all_parties.items()):
-                        pslots = list(pinfo.get("members") or [])
-                        if all(c in pslots for c in chosen_sally):
-                            matched_pid = int(pid)
-                            break
-
-                if matched_pid is None and hasattr(self.api, "update_party_info"):
-                    bench = [c for c in default_party[1] if c >= 0 and c not in chosen_sally]
-                    staged_6 = (chosen_sally + bench + [-1] * 6)[:6]
-                    if staged_6 != last_staged_slots:
-                        try:
-                            up = self.api.update_party_info(
-                                staged_6, party_id=spare_pid, party_name=f"Party{spare_pid + 1}"
-                            )
-                            if up.get("ok"):
-                                last_staged_slots = staged_6
-                                all_parties[spare_pid] = {
-                                    "partyId": spare_pid,
-                                    "partyName": f"Party{spare_pid + 1}",
-                                    "members": staged_6,
-                                    "supports": [-1] * 6,
-                                }
-                                matched_pid = spare_pid
-                        except Exception:
-                            matched_pid = None
-                    else:
-                        matched_pid = spare_pid
-
-                if matched_pid is not None:
-                    extra_roster: list[tuple[str, int, list[int], int, bool]] = [
-                        ("roster_auto", matched_pid, deploy_6, eff_sup, True)
-                    ]
-                    # Stages with a guest/NPC ally (e.g. bel=2 on 30294003) reject 2 player fighters with
-                    # status=15017 and require deploying only the single required character.
-                    if len(chosen_sally) > 1:
-                        solo_6 = [chosen_sally[0], -1, -1, -1, -1, -1]
-                        extra_roster.append(("roster_auto_solo", matched_pid, solo_6, eff_sup, True))
-                    if eff_sup != -1:
-                        extra_roster.append(("roster_auto_nosup", matched_pid, deploy_6, -1, True))
-                    seen_keys = {(c[1], tuple(c[2]), c[3], c[4]) for c in extra_roster}
-                    cands = extra_roster + [c for c in cands if (c[1], tuple(c[2]), c[3], c[4]) not in seen_keys]
-
-            stage_res: dict[str, Any] = {"ok": False, "status": -1}
-            first_fail: dict[str, Any] | None = None
-
-            for _label, pid, members, sup, needs_up in cands:
-                try:
-                    res = self.api.clear_story_stage(
-                        sid,
-                        party_id=pid,
-                        members=members,
-                        support_leader_id=sup,
-                        upload_template=upload_tpl if needs_up else None,
-                        challenge_mask=chal_mask if needs_up else 0,
-                        battle_delay=b_delay if needs_up else min(b_delay, 0.1),
-                    )
-                except (EOFError, OSError):
-                    self.reconnect()
-                    res = self.api.clear_story_stage(
-                        sid,
-                        party_id=pid,
-                        members=members,
-                        support_leader_id=sup,
-                        upload_template=upload_tpl if needs_up else None,
-                        challenge_mask=chal_mask if needs_up else 0,
-                        battle_delay=b_delay if needs_up else min(b_delay, 0.1),
-                    )
-                stage_res = res
-                if res.get("ok"):
-                    if bel_key != (-1, -1, -1) and needs_up:
-                        learned_party[bel_key] = (pid, members, sup)
-                    break
-                if first_fail is None:
-                    first_fail = res
-                st_code = res.get("status")
-                if st_code in STAMINA_EMPTY_STATUSES:
-                    summary["status"] = "stamina_empty"
-                    summary["stopped_at"] = sid
-                    break
-                # Fast-exit candidate loop on event closed / key required / limit-gated / prereq locked
-                if st_code in (15006, 15019, 15020, 15024, 30300):
+                if summary["status"] == "stamina_empty":
                     break
 
-            if not stage_res.get("ok") and first_fail is not None:
-                stage_res = first_fail
+                stages_since_claim += 1
+                if auto_claim and stages_since_claim >= 35:
+                    _refresh_roster(sweep_first=True)
 
-            summary["ran"] += 1
-            st_code = stage_res.get("status")
-            if stage_res.get("ok"):
-                summary["cleared"] += 1
-                last_cleared_grp = grp
-            elif summary["status"] == "stamina_empty":
-                pass
-            elif st_code in EVENT_SKIP_STATUSES:
-                reason = f"{EVENT_SKIP_STATUSES[st_code]} (status={st_code})"
-                skipped_sids.add(sid)
-                skipped_reasons.setdefault(grp, reason)
-                # Only close the whole group on closed/key/daily-limit; per-stage skip on unit/tag/prereq!
-                if st_code in (15006, 15019, 15020, 30300):
-                    closed_groups[grp] = reason
-                summary["skipped_restricted"] += 1
-            else:
-                summary["failed"].append({"id": sid, "group": grp, "status": st_code, "stage": stage_res.get("stage")})
+                if s_delay > 0 and idx + 1 < len(batch):
+                    time.sleep(s_delay)
 
-            if on_progress:
-                on_progress(
-                    {
-                        "idx": idx + 1,
-                        "total": len(stages),
-                        "id": sid,
-                        "group": grp,
-                        "label": row["groupLabel"],
-                        "ok": stage_res.get("ok"),
-                        "skipped": sid in skipped_sids,
-                        "status": st_code,
-                        "elapsed_s": stage_res.get("elapsed_s"),
-                        "cleared": summary["cleared"],
-                        "skipped_restricted": summary["skipped_restricted"],
-                        "claim_sweeps": summary["claim_sweeps"],
-                    }
-                )
-
-            if summary["status"] == "stamina_empty":
-                break
-
-            stages_since_claim += 1
-            if auto_claim and stages_since_claim >= 35:
-                self.claim_all_rewards(permanent_only=False)
-                summary["claim_sweeps"] += 1
-                stages_since_claim = 0
-                refreshed = self.api.get_items_state()
-                owned_chars = [int(c) for c in (refreshed.get("ownedChars") or []) if int(c) >= 0]
-
-            if s_delay > 0 and idx + 1 < len(stages):
-                time.sleep(s_delay)
+        initial_owned = set(owned_chars)
+        initial_zpow = dict(char_zpower)
+        _run_stage_batch(stages, is_pass2=False)
 
         if auto_claim:
             self.claim_all_rewards(permanent_only=False)
             summary["claim_sweeps"] += 1
+
+        # Pass 2: if new characters or Z-Power unlocked during Pass 1, immediately re-attempt roster-skipped stages!
+        if summary["status"] != "stamina_empty" and roster_skipped_rows and summary["cleared"] > 0:
+            new_owned, new_zpow = _refresh_roster(sweep_first=False)
+            roster_grew = bool(new_owned - initial_owned) or any(
+                int(new_zpow.get(c, 0)) > int(initial_zpow.get(c, 0)) for c in new_zpow
+            )
+            if roster_grew:
+                retry_sids = {int(r["storyId"]) for r in roster_skipped_rows}
+                skipped_sids.difference_update(retry_sids)
+                _run_stage_batch(roster_skipped_rows, is_pass2=True)
+                if auto_claim and cleared_since_refresh > 0:
+                    self.claim_all_rewards(permanent_only=False)
+                    summary["claim_sweeps"] += 1
 
         merged_skipped = dict(skipped_reasons)
         merged_skipped.update(closed_groups)
