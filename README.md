@@ -63,7 +63,7 @@ frown
 Simply run `frown` and navigate with `↑` / `↓`, `Enter`, and `Esc`:
 
 - **Create a fresh account:** Select **Accounts → Create New Account** → solve Bandai's official Capy popup → FROWN automatically finishes the tutorial (`0 CC` spent).
-- **Import an existing account:** Select **Accounts → Login with Bandai Namco ID** → sign in through Bandai's official popup.
+- **Import an existing account:** Select **Accounts → Login with Bandai Namco ID** → sign in through Bandai's official popup *(transfers the save to your PC — logs your phone out for 24 hours until you transfer back)*.
 - **Start farming:** Select **Start Farming → Story Farming / Event Farming / Daily Routine / Claim Rewards** from the main menu.
 
 ### 2. CLI Commands
@@ -118,7 +118,7 @@ Each account is stored independently in `accounts/<alias>.json` and guarded by a
 - **Target Client:** Currently targets **Dragon Ball Legends Global (Android)** (`com.bandainamcoent.dblegends_ww`).
 - **Transferring to Your Android Phone:** Link your farmed account with `frown -a <alias> link`, then use **Support → Transfer Data → Bandai Namco ID** in Dragon Ball Legends on any Android device worldwide. Your Chrono Crystals transfer intact (Android → Android).
 - **Cross-OS Warning (iOS):** Per Dragon Ball Legends rules, transferring an Android account to an iPhone/iPad resets Chrono Crystals to `0`. Global iOS support is on the roadmap.
-- **Bandai Server Transfer Rules:** Transferring an account onto a phone rotates its active server login key (invalidating the old local key on PC) and starts Bandai's standard **24-hour transfer cooldown**. Run `frown -a <alias> unlink` *before* transferring to a device if you want to detach a Bandai Namco ID immediately.
+- **Bandai Server Transfer Rules:** DB Legends only allows one active device per account. Transferring in **either direction** (phone → PC via `login`, or PC → phone) rotates the active login key — logging the previous device out (`CR901006`) — and starts Bandai's **24-hour transfer cooldown**. Wait 24 hours, then transfer back via **Support → Transfer Data → Bandai Namco ID**. *(iOS warning: importing an iOS account into FROWN's Android client resets Chrono Crystals to `0`.)* Run `frown -a <alias> unlink` *before* transferring to a device if you want to detach a Bandai Namco ID immediately.
 
 ---
 
