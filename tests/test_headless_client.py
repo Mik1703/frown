@@ -1067,14 +1067,16 @@ def test_bnid_rom_region_zero_and_transfer_preview():
         assert cid == CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS
         assert pl[0] == 0  # romRegion=0 (WW)
         assert pl[1] == SNS_BNID
-        body = encode_str("EU") + encode_str("9999999999") + encode_str("player1") + struct.pack("<q", 0)
+        # Exact IL2CPP RequestUserInfoWithSnsIdResponse layout: ReadByte + String10 + String10 + ReadShortLE
+        body = bytes([2]) + encode_str("9999999999") + encode_str("player1") + struct.pack("<h", 0)
         return 0, body
 
     login = LoginApiClient(transport=FakeTransport(login_handler))
     info = login.request_user_info_with_sns(SNS_BNID, "oauth_code_123")
-    assert info["region"] == "EU"
+    assert info["regionId"] == 2
     assert info["playerId"] == "9999999999"
     assert info["playerName"] == "player1"
+    assert info["remainingTime"] == 0
     assert len(seen) == 1
 
 
@@ -1327,3 +1329,80 @@ def test_decode_present_ids_raw_and_gzip_protobuf():
     assert decode_present_ids(b"") == []
     assert compute_challenge_mask([1, 3, 13, -1, -1, -1, -1]) == 111
     assert compute_challenge_mask([1, 2, 3, 4, 5, 6, 7]) == 1111111
+
+
+def test_bnid_two_step_transfer_wire_format_cooldown_and_errors(tmp_path: Path):
+    import uuid
+    from frown.cli import _format_error
+    from frown.headless.auth import import_bnid_account
+    from frown.headless.protocol import (
+        CMD_LOGIN_REQUEST_LOGIN_ID,
+        CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+        CodebookError,
+        LoginApiClient,
+        ROM_REGION_WW,
+        SNS_BNID,
+        TransferCooldownError,
+    )
+
+    # 1. Exact 2-step official transfer on ONE LoginApiClient socket:
+    #    Step 1: RequestUserInfoWithSnsId (0x0002) -> uint8 regionId + String10 playerId + String10 playerName + int16 remainingTime
+    #    Step 2: RequestLoginId (0x0003) -> 16B newGuid.bytes_le + 16B newKey.bytes_le -> uint64 uid + String2 region + String2 lang
+    seen: list[tuple[int, bytes]] = []
+
+    def ok_handler(cid: int, pl: bytes):
+        seen.append((cid, pl))
+        if cid == CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS:
+            assert pl == bytes([ROM_REGION_WW, SNS_BNID]) + encode_str("OAUTH_CODE_42") + encode_str("")
+            body = bytes([2]) + encode_str("12345678901") + encode_str("ExistingAcc") + struct.pack("<h", 0)
+            return 0, body
+        if cid == CMD_LOGIN_REQUEST_LOGIN_ID:
+            assert len(pl) == 32
+            # Verify both 16-byte slices decode cleanly as valid little-endian UUIDs
+            assert uuid.UUID(bytes_le=pl[:16]) != uuid.UUID(bytes_le=pl[16:32])
+            body = struct.pack("<Q", 987654321012345) + encode_str("US") + encode_str("EN")
+            return 0, body
+        raise AssertionError(f"Unexpected cmdId {cid:#x}")
+
+    tr = FakeTransport(ok_handler)
+    login = LoginApiClient(transport=tr)
+    creds = import_bnid_account(
+        "existing1",
+        "https://dble.bn-ent.net/?code=OAUTH_CODE_42&state=ok",
+        accounts_dir=tmp_path,
+        login_client=login,
+    )
+    assert [c for c, _ in seen] == [CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS, CMD_LOGIN_REQUEST_LOGIN_ID]
+    assert creds.uid == 987654321012345
+    assert creds.player_id == "12345678901"
+    assert creds.player_name == "ExistingAcc"
+    assert creds.region == "US"
+    assert creds.lang == "EN"
+    assert creds.bnid_linked is True
+    assert creds.auth_source == "bnid"
+    # Verify exact bytes sent in Step 2 match the saved (guid, key)
+    assert seen[1][1] == uuid.UUID(creds.guid).bytes_le + uuid.UUID(creds.key).bytes_le
+    assert load_account("existing1", accounts_dir=tmp_path).player_name == "ExistingAcc"
+
+    # 2. Active 24-hour transfer cooldown (remainingTime >= 1) stops before RequestLoginId (0x0003)
+    cd_calls: list[int] = []
+
+    def cooldown_handler(cid: int, pl: bytes):
+        cd_calls.append(cid)
+        assert cid == CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS
+        return 0, bytes([2]) + encode_str("111222333") + encode_str("CooldownAcc") + struct.pack("<h", 12)
+
+    cd_login = LoginApiClient(transport=FakeTransport(cooldown_handler))
+    with pytest.raises(TransferCooldownError) as ei:
+        import_bnid_account("cd_acc", "CODE_CD", accounts_dir=tmp_path, login_client=cd_login)
+    assert cd_calls == [CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS]
+    assert "24 hours" in _format_error(ei.value)
+    assert not (tmp_path / "cd_acc.json").exists()
+
+    # 3. NotFound (1003) on RequestUserInfoWithSnsId & InvalidRequest (1006) friendly error messages
+    nf_login = LoginApiClient(transport=FakeTransport(lambda c, p: (1003, b"")))
+    with pytest.raises(CodebookError) as nf_ei:
+        import_bnid_account("nf_acc", "CODE_NF", accounts_dir=tmp_path, login_client=nf_login)
+    assert nf_ei.value.status == 1003
+    assert "No Global DB Legends account found" in _format_error(nf_ei.value)
+    assert "24-hour transfer cooldown" in _format_error(CodebookError("err", status=1006))

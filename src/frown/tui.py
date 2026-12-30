@@ -1091,18 +1091,19 @@ class FrownTUI:
 
         self._clear_and_header(
             f"BANDAI NAMCO ID LOGIN · {alias}",
-            "Sign in inside the popup window — it closes automatically after redirect.",
+            "Sign in inside the popup — transfers save data (Bandai's 24h transfer cooldown applies).",
             badge=("BNID POPUP", "primary"),
         )
         try:
             if not find_chromium_browser():
                 raise BrowserAuthError("Edge/Chrome not found — run `frown login <alias> --no-window` for manual mode.")
             code = capture_bnid_code(build_bnid_login_url())
-            with self.console.status("[cyan]Importing account from Bandai Namco ID...[/cyan]", spinner="dots"):
+            with self.console.status("[cyan]Transferring account from Bandai Namco ID...[/cyan]", spinner="dots"):
                 creds = import_bnid_account(alias, code, accounts_dir=self.accounts_dir)
             self._set_active(creds.name)
             self._refresh_status(creds, show_card=False)
-            self.toast = (f"Logged in & saved '{creds.name}' (Bandai ID linked).", "success")
+            ign = f" ({creds.player_name})" if creds.player_name else ""
+            self.toast = (f"Logged in & saved '{creds.name}'{ign}.", "success")
         except BrowserAuthCancelled:
             self.toast = ("Bandai Namco ID login cancelled.", "warning")
         except Exception as exc:

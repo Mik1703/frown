@@ -181,17 +181,30 @@ def import_bnid_account(
     code_or_url: str,
     *,
     accounts_dir: Path | None = None,
+    rom_region: int = ROM_REGION_WW,
+    login_client: LoginApiClient | None = None,
 ) -> AccountCredentials:
-    """Exchange a Bandai Namco ID OAuth code for `(guid, key)` and save to `accounts/<name>.json`."""
+    """Transfer an existing Bandai Namco ID account via the official 2-step flow and save to `accounts/<name>.json`.
+
+    Matches DBL's `PreviewTakeOverUserStatus` (`RequestUserInfoWithSnsId 0x0002`, `romRegion=0`)
+    followed by `GetTakeOverUserStatus` (`RequestLoginId 0x0003`, fresh `newGuid`/`newKey`) on one
+    open LoginAPI connection.
+    """
     code = extract_bnid_code(code_or_url)
-    with LoginApiClient() as login:
-        res = login.request_login_id_with_sns(SNS_BNID, code, "")
+    if login_client is not None:
+        res = login_client.transfer_with_sns(SNS_BNID, code, "", rom_region=rom_region)
+    else:
+        with LoginApiClient() as login:
+            res = login.transfer_with_sns(SNS_BNID, code, "", rom_region=rom_region)
     creds = AccountCredentials(
         name=name,
         guid=res["guid"],
         key=res["key"],
         region=res["region"],
         lang=res["lang"],
+        uid=int(res.get("uid") or 0),
+        player_id=str(res.get("playerId") or ""),
+        player_name=str(res.get("playerName") or ""),
         platform_user_id=secrets.token_hex(8),
         bnid_linked=True,
         auth_source="bnid",

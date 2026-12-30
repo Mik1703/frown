@@ -339,7 +339,8 @@ def _extract_capy_from_cdp_event(msg: dict[str, Any]) -> str | None:
 def _extract_bnid_code_from_url(url: str, redirect_prefix: str = BNID_REDIRECT_URI) -> str | None:
     if not url:
         return None
-    if url.startswith(redirect_prefix) and "code=" in url:
+    prefix = redirect_prefix.rstrip("/")
+    if (url.startswith(prefix + "/") or url.startswith(prefix + "?")) and "code=" in url:
         try:
             return extract_bnid_code(url)
         except ValueError:

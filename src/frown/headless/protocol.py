@@ -152,6 +152,22 @@ class ApiVersionMismatchError(CodebookError):
         )
 
 
+class TransferCooldownError(CodebookError):
+    """Raised when Bandai reports an active 24-hour data transfer cooldown (remainingTime >= 1)."""
+
+    def __init__(self, *, player_id: str = "", player_name: str = "", remaining_time: int = 1):
+        self.player_id = player_id
+        self.player_name = player_name
+        self.remaining_time = int(remaining_time)
+        who = f"'{player_name}' (ID {player_id})" if player_name or player_id else "this account"
+        super().__init__(
+            f"Data transfer cooldown is active for {who} — Bandai only allows one data transfer every 24 hours. "
+            "Wait until 24 hours have passed since the last transfer and try again.",
+            cmd_id=CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+            status=0,
+        )
+
+
 def calc_crc(data: bytes) -> int:
     """Codebook.Runtime.Packet.CalcCrc: bitwise-NOT of signed-byte sum (uint16)."""
     s = sum(b if b < 128 else b - 256 for b in data)
@@ -414,7 +430,13 @@ class LoginApiClient:
         *,
         rom_region: int = ROM_REGION_WW,
     ) -> dict[str, Any]:
-        """Preview account transfer info via RequestUserInfoWithSnsId (0x0002) — same RPC Android uses."""
+        """Step 1 of official Data Transfer: RequestUserInfoWithSnsId (0x0002).
+
+        Verified against `RequestUserInfoWithSnsIdRequest.ToByteString` and
+        `RequestUserInfoWithSnsIdResponse..ctor` in DBL v6.34.0 `libil2cpp.so`:
+          Request:  uint8(romRegion=0) || uint8(snsT) || String1200(token) || String1200(tokenSecret)
+          Response: uint8(_regionId) || String10(_playerId) || String10(_playerName) || int16_le(_remainingTime)
+        """
         payload = (
             bytes([rom_region & 0xFF, sns_type & 0xFF])
             + encode_str(token)
@@ -427,45 +449,100 @@ class LoginApiClient:
                 cmd_id=CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
                 status=st,
             )
-        pos = 0
-        region, pos = decode_str(body, pos) if pos < len(body) else ("", pos)
+        if not body:
+            raise CodebookError(
+                "Empty RequestUserInfoWithSnsIdResponse",
+                cmd_id=CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+                status=st,
+            )
+        region_id = body[0]
+        pos = 1
         player_id, pos = decode_str(body, pos) if pos < len(body) else ("", pos)
         player_name, pos = decode_str(body, pos) if pos < len(body) else ("", pos)
-        remaining_time = struct.unpack_from("<q", body, pos)[0] if pos + 8 <= len(body) else 0
+        remaining_time = struct.unpack_from("<h", body, pos)[0] if pos + 2 <= len(body) else 0
         return {
-            "region": region,
+            "regionId": region_id,
             "playerId": player_id,
             "playerName": player_name,
             "remainingTime": remaining_time,
         }
 
-    def request_login_id_with_sns(
+    def request_login_id(
+        self,
+        new_guid_str: str,
+        new_key_str: str,
+    ) -> dict[str, Any]:
+        """Step 2 of official Data Transfer: RequestLoginId (0x0003) on the SAME open LoginAPI socket.
+
+        Verified against `RequestLoginIdRequest.ToByteString` and `RequestLoginIdResponse..ctor`
+        in DBL v6.34.0 `libil2cpp.so`:
+          Request:  bytes16(newGuid.bytes_le) || bytes16(newKey.bytes_le)
+          Response: uint64_le(_uid) || String2(_regionId) || String2(_languageId)
+        """
+        payload = uuid.UUID(new_guid_str).bytes_le + uuid.UUID(new_key_str).bytes_le
+        st, body = self.sock.rpc(CMD_LOGIN_REQUEST_LOGIN_ID, payload)
+        if st != 0:
+            raise CodebookError(
+                f"LoginAPI.RequestLoginId failed with status={st}",
+                cmd_id=CMD_LOGIN_REQUEST_LOGIN_ID,
+                status=st,
+            )
+        if len(body) < 8:
+            raise CodebookError(
+                f"Short RequestLoginIdResponse: {len(body)} bytes",
+                cmd_id=CMD_LOGIN_REQUEST_LOGIN_ID,
+                status=st,
+            )
+        uid = struct.unpack_from("<Q", body, 0)[0]
+        pos = 8
+        region, pos = decode_str(body, pos) if pos < len(body) else ("EU", pos)
+        lang, pos = decode_str(body, pos) if pos < len(body) else ("EN", pos)
+        return {
+            "uid": uid,
+            "region": region or "EU",
+            "lang": lang or "EN",
+        }
+
+    def transfer_with_sns(
         self,
         sns_type: int,
         token: str,
         token_secret: str = "",
+        *,
+        rom_region: int = ROM_REGION_WW,
+        new_guid: str | None = None,
+        new_key: str | None = None,
     ) -> dict[str, Any]:
-        """Exchange an official OAuth code (e.g. Bandai Namco ID, sns_type=3) for `(guid, key, region, lang)`."""
-        payload = bytes([sns_type & 0xFF]) + encode_str(token) + encode_str(token_secret)
-        st, body = self.sock.rpc(CMD_LOGIN_REQUEST_LOGIN_ID_WITH_SNS, payload)
-        if st != 0:
-            raise CodebookError(
-                f"LoginAPI.RequestLoginIdWithSnsId failed with status={st}",
-                cmd_id=CMD_LOGIN_REQUEST_LOGIN_ID_WITH_SNS,
-                status=st,
+        """Complete official 2-step Data Transfer on one open LoginAPI connection:
+
+        1. `RequestUserInfoWithSnsId (0x0002)` with `romRegion=0` (binds account to TCP session & previews metadata)
+        2. Guard against Bandai's 24-hour transfer cooldown (`remainingTime >= 1`)
+        3. `RequestLoginId (0x0003)` with freshly generated `(newGuid, newKey)` (rotates server credentials)
+        """
+        info = self.request_user_info_with_sns(
+            sns_type,
+            token,
+            token_secret,
+            rom_region=rom_region,
+        )
+        if info["remainingTime"] >= 1:
+            raise TransferCooldownError(
+                player_id=info["playerId"],
+                player_name=info["playerName"],
+                remaining_time=info["remainingTime"],
             )
-        if len(body) < 32:
-            raise CodebookError(f"Short RequestLoginIdWithSnsIdResponse: {len(body)} bytes")
-        guid = str(uuid.UUID(bytes_le=body[0:16]))
-        key = str(uuid.UUID(bytes_le=body[16:32]))
-        pos = 32
-        region, pos = decode_str(body, pos) if pos < len(body) else ("EU", pos)
-        lang, pos = decode_str(body, pos) if pos < len(body) else ("EN", pos)
+        guid_str = str(uuid.UUID(new_guid)) if new_guid else str(uuid.uuid4())
+        key_str = str(uuid.UUID(new_key)) if new_key else str(uuid.uuid4())
+        res = self.request_login_id(guid_str, key_str)
         return {
-            "guid": guid,
-            "key": key,
-            "region": region or "EU",
-            "lang": lang or "EN",
+            "guid": guid_str,
+            "key": key_str,
+            "uid": res["uid"],
+            "region": res["region"],
+            "lang": res["lang"],
+            "regionId": info["regionId"],
+            "playerId": info["playerId"],
+            "playerName": info["playerName"],
         }
 
     @classmethod

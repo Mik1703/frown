@@ -69,6 +69,7 @@ from frown.headless.protocol import (
     CodebookError,
     LoginApiClient,
     ROM_REGION_WW,
+    TransferCooldownError,
     get_configured_api_version,
     save_api_version,
 )
@@ -129,7 +130,7 @@ def _fmt_bnid_status(bnid_linked: bool | None, auth_source: str | None = None, *
 
 
 def _format_error(exc: Exception) -> str:
-    if isinstance(exc, ApiVersionMismatchError):
+    if isinstance(exc, (ApiVersionMismatchError, TransferCooldownError)):
         return str(exc)
     if isinstance(exc, CodebookError):
         st = exc.status
@@ -138,12 +139,21 @@ def _format_error(exc: Exception) -> str:
             7: "OAuth token expired — retry the login/link command.",
             8: "Another account is already linked to this Bandai Namco ID.",
             501: "Game update detected: API version is outdated. Run `check-version --save` or `set-version <N>`.",
+            503: "Login authorization failed — verify your credentials or re-login with Bandai ID.",
             701: "This Bandai Namco ID is already linked to another DB Legends account.",
             702: "Bandai Namco ID authorization code expired or invalid — try again.",
             703: "This account is already linked to a Bandai Namco ID.",
             903: "Previous login session is still closing on Bandai's server — wait a few seconds and retry.",
             1001: "Player already exists for this identity.",
             1002: "Capy CAPTCHA token expired or already used — solve a fresh puzzle.",
+            1003: (
+                "No Global DB Legends account found for this Bandai Namco ID (or the login code expired) — "
+                "make sure Data Transfer Setup is completed in-game for the Global version."
+            ),
+            1006: (
+                "Session key invalidated — this account was transferred to another device. "
+                "Import it again after Bandai's 24-hour transfer cooldown."
+            ),
             7001: "In-game name rejected by Bandai's word filter — try a different IGN.",
             15014: "Party rejected for this stage (character/restriction mismatch).",
             15024: "Stage is locked — clear prerequisite chapters first.",
@@ -540,10 +550,13 @@ class FrownController:
     ) -> int:
         self._guard_new_alias(name, overwrite=overwrite)
         raw_code = _obtain_bnid_code(no_window=no_window, explicit=code, purpose="login")
-        with console.status("[cyan]Exchanging Bandai Namco ID token...[/cyan]", spinner="dots"):
+        with console.status("[cyan]Transferring account via Bandai Namco ID...[/cyan]", spinner="dots"):
             creds = import_bnid_account(name, raw_code, accounts_dir=self.accounts_dir)
         self.active_account = creds.name
-        console.print(f"[green]Logged in & saved[/green] [bold]{creds.name}[/bold] (region={creds.region}, Bandai ID linked)")
+        console.print(
+            f"[green]Logged in & saved[/green] [bold]{creds.name}[/bold] "
+            f"(IGN={creds.player_name or '-'}, ID={creds.player_id or '-'}, region={creds.region}, Bandai ID linked)"
+        )
         return self.do_status(creds.name)
 
     def do_link(
