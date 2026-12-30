@@ -883,7 +883,7 @@ class HeadlessApiClient:
     def update_user_name(self, name: str, *, nonce: int | None = None) -> dict[str, Any]:
         name = name[:10]
         payload = encode_str(name) + struct.pack("<q", nonce if nonce is not None else _now_ms())
-        st, body = self.sock.rpc(CMD_UPDATE_USER_NAME, payload)
+        st, body = self._rpc(CMD_UPDATE_USER_NAME, payload)
         if st != 0:
             raise CodebookError(f"UpdateUserName({name!r}) failed status={st}", cmd_id=CMD_UPDATE_USER_NAME, status=st)
         common, _ = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -991,19 +991,27 @@ class HeadlessApiClient:
             "common": common,
         }
 
-    def get_user_item_and_point(self) -> dict[str, Any]:
-        st, body = self._rpc(CMD_GET_USER_ITEM_AND_POINT_PROTO, struct.pack("<i", 1))
-        if st != 0:
-            raise CodebookError(
-                f"GetUserItemAndPointProto failed status={st}",
-                cmd_id=CMD_GET_USER_ITEM_AND_POINT_PROTO,
-                status=st,
-            )
-        common, pos = parse_common(body, 0)
-        _page, _page_size, _last_page = struct.unpack_from("<iii", body, pos)
-        pos += 12
-        raw, _ = decode_bytes_list(body, pos)
-        raw = _maybe_gunzip(raw)
+    def get_user_item_and_point(self, *, max_pages: int = 20) -> dict[str, Any]:
+        """Fetch and decode ALL pages of GetUserItemAndPointProto (0x1033)."""
+        chunks: list[bytes] = []
+        common: dict[str, Any] = {}
+        page = 1
+        last_page = 1
+        while page <= last_page and page <= max_pages:
+            st, body = self._rpc(CMD_GET_USER_ITEM_AND_POINT_PROTO, struct.pack("<i", page))
+            if st != 0:
+                raise CodebookError(
+                    f"GetUserItemAndPointProto(page={page}) failed status={st}",
+                    cmd_id=CMD_GET_USER_ITEM_AND_POINT_PROTO,
+                    status=st,
+                )
+            common, pos = parse_common(body, 0)
+            _page, _page_size, last_page = struct.unpack_from("<iii", body, pos)
+            pos += 12
+            chunk, _ = decode_bytes_list(body, pos)
+            chunks.append(chunk)
+            page += 1
+        raw = _maybe_gunzip(b"".join(chunks)) if chunks else b""
         zeni = 0
         paid_cc = 0
         free_cc = 0
@@ -1040,7 +1048,7 @@ class HeadlessApiClient:
                 if it_type == 8 and it_id == 0 and it_cnt is not None:
                     rare_medals = it_cnt
         return {
-            "status": st,
+            "status": 0,
             "zeni": zeni,
             "paidCC": paid_cc,
             "freeCC": free_cc,
@@ -1435,7 +1443,7 @@ class HeadlessApiClient:
                 f"Refusing gasha_id={gasha_id}: headless client only permits free tutorial gashaId={TUTORIAL_FREE_GASHA_ID} (0 CC)."
             )
         payload = struct.pack("<iq", int(gasha_id), nonce if nonce is not None else _now_ms())
-        st, body = self.sock.rpc(CMD_EXECUTE_GASHA, payload)
+        st, body = self._rpc(CMD_EXECUTE_GASHA, payload)
         if st != 0:
             raise CodebookError(f"ExecuteGasha({gasha_id}) failed status={st}", cmd_id=CMD_EXECUTE_GASHA, status=st)
         common, _ = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -1467,7 +1475,7 @@ class HeadlessApiClient:
     def update_favorite_character(self, char_id: int = 9000, *, nonce: int | None = None) -> dict[str, Any]:
         """Set favorite/home display character (UpdateFavoriteCharacter 0x1318)."""
         payload = struct.pack("<hq", int(char_id), nonce if nonce is not None else _now_ms())
-        st, body = self.sock.rpc(CMD_UPDATE_FAVORITE_CHARACTER, payload)
+        st, body = self._rpc(CMD_UPDATE_FAVORITE_CHARACTER, payload)
         if st != 0:
             raise CodebookError(
                 f"UpdateFavoriteCharacter({char_id}) failed status={st}",

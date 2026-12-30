@@ -160,6 +160,8 @@ def _format_error(exc: Exception) -> str:
             7001: "In-game name rejected by Bandai's word filter — try a different IGN.",
             15014: "Party rejected for this stage (character/restriction mismatch).",
             15024: "Stage is locked — clear prerequisite chapters first.",
+            16003: "Party update rejected (invalid or unowned character slot).",
+            16110: "Support leader mismatch for the selected party — retry or re-sync account state.",
             30101: "Out of Energy (stopped safely with 0 CC spent).",
             30102: "Out of Energy (stopped safely with 0 CC spent).",
             30103: "Out of Energy (stopped safely with 0 CC spent).",

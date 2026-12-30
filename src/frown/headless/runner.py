@@ -500,6 +500,7 @@ class HeadlessRunner:
                     missions[mt] = max(missions.get(mt, 0), r_extra.get("resultBytes", 0))
 
         # Banner-grouped Special-tab missions (mission_type=6, e.g. Story Special Missions 5010 & free Special banners)
+        # plus Mission Plan (mt=5, banner=10100) and Intermediate Missions (mt=10, banner=5000).
         special_banners: dict[int, int] = {}
         special_ids = (
             load_active_special_banner_ids(self.perm_banners_path)
@@ -509,6 +510,11 @@ class HeadlessRunner:
         for sbid in special_ids:
             sres = self.api.claim_mission_bulk(sbid, 6)
             special_banners[sbid] = sres.get("resultBytes", 0) if sres.get("ok") else 0
+        if sweep_temp_banners:
+            for extra_bid, extra_mt in ((10100, 5), (5000, 10)):
+                eres = self.api.claim_mission_bulk(extra_bid, extra_mt)
+                if eres.get("ok"):
+                    missions[extra_mt] = max(missions.get(extra_mt, 0), eres.get("resultBytes", 0))
 
         presents = self.claim_all_presents()
         out: dict[str, Any] = {"missions": missions, "presents": presents}
@@ -946,26 +952,15 @@ class HeadlessRunner:
         ticket_floor: int = 50,
         run_delay: float = 0.25,
     ) -> dict[str, Any]:
-        """Run one full daily routine: CheckNewDay -> Stamps -> Adventures -> Claims -> optional skip-farm -> receipt."""
+        """Run one full daily routine: CheckNewDay -> Adventures -> Claims -> optional skip-farm -> Stamps -> receipt."""
         t0 = time.perf_counter()
+        self.sync_master_data()
         before = self.get_status()
 
         # 1. Daily login reset & streak
         checkin = self.api.check_new_day_info()
 
-        # 2. Stamp card check & claim (only if deliverables exist)
-        stamps_summary: dict[str, Any] = {"groups": 0, "claimed": 0, "results": []}
-        if claim_stamps:
-            groups = self.api.get_stamp_status()
-            stamps_summary["groups"] = len(groups)
-            for g in groups:
-                if g.get("hasUnreceivedReward"):
-                    r = self.api.claim_stamp_reward(int(g["missionPlanGroupId"]))
-                    stamps_summary["results"].append(r)
-                    if r.get("ok"):
-                        stamps_summary["claimed"] += 1
-
-        # 3. Complete any finished Adventures
+        # 2. Complete any finished Adventures
         adv_summary: dict[str, Any] = {"ready": 0, "completed": 0, "status": "none"}
         if complete_adventures:
             disp = self.api.get_dispatch_info()
@@ -976,10 +971,10 @@ class HeadlessRunner:
                 adv_summary["completed"] = int(cr.get("completed") or 0)
                 adv_summary["status"] = "ok" if cr.get("ok") else f"status={cr.get('status')}"
 
-        # 4. Sweep all active unlocked missions (permanent + temporary Event banners + optional Daily) + Present Box
+        # 3. Sweep all active unlocked missions (permanent + temporary Event/Special banners + optional Daily) + Present Box
         first_claim = self.claim_all_rewards(permanent_only=False, include_daily=include_daily_missions)
 
-        # 5. Optional skip-ticket farm (0 CC hard guard, respects EN & ticket reserve floors)
+        # 4. Optional skip-ticket farm (0 CC hard guard, respects EN & ticket reserve floors)
         skip_summary: dict[str, Any] | None = None
         if skip_stage is not None:
             skip_summary = {
@@ -1015,6 +1010,20 @@ class HeadlessRunner:
 
             # Final claim sweep after farming
             self.claim_all_rewards(permanent_only=False, include_daily=include_daily_missions)
+
+        # 5. Stamp / Mission Plan rewards check & claim AFTER missions/adventures/skips earn points
+        stamps_summary: dict[str, Any] = {"groups": 0, "claimed": 0, "results": []}
+        if claim_stamps:
+            groups = self.api.get_stamp_status()
+            stamps_summary["groups"] = len(groups)
+            for g in groups:
+                if g.get("hasUnreceivedReward"):
+                    r = self.api.claim_stamp_reward(int(g["missionPlanGroupId"]))
+                    stamps_summary["results"].append(r)
+                    if r.get("ok"):
+                        stamps_summary["claimed"] += 1
+            if stamps_summary["claimed"] > 0:
+                self.claim_all_presents()
 
         after = self.get_status()
         deltas = {
@@ -1522,10 +1531,13 @@ class HeadlessRunner:
         stages_since_claim = 0
         t_start = time.perf_counter()
 
-        def _refresh_roster(*, sweep_first: bool = True) -> tuple[set[int], dict[int, int]]:
+        def _refresh_roster(*, sweep_first: bool = True, fast_sweep: bool = False) -> tuple[set[int], dict[int, int]]:
             nonlocal owned_chars, char_zpower, char_zenkai, char_level, stages_since_claim, cleared_since_refresh
             if sweep_first and auto_claim and stages_since_claim > 0:
-                self.claim_all_rewards(permanent_only=False)
+                if fast_sweep:
+                    self.claim_all_rewards(permanent_only=True, include_daily=False, include_events=False)
+                else:
+                    self.claim_all_rewards(permanent_only=False)
                 summary["claim_sweeps"] += 1
                 stages_since_claim = 0
             refreshed = self.api.get_items_state()
@@ -1767,8 +1779,8 @@ class HeadlessRunner:
                     break
 
                 stages_since_claim += 1
-                if auto_claim and stages_since_claim >= 35:
-                    _refresh_roster(sweep_first=True)
+                if auto_claim and stages_since_claim >= 60:
+                    _refresh_roster(sweep_first=True, fast_sweep=True)
 
                 if s_delay > 0 and idx + 1 < len(batch):
                     time.sleep(s_delay)

@@ -1767,3 +1767,76 @@ def test_zenkai_and_level_roster_selection_picks_zenkai_unit_over_party1(tmp_pat
     assert res["skipped_restricted"] == 1
     assert [sid for sid, _ in played] == [31226011]  # 35011502 pre-skipped with 0 Play calls!
     assert res["failed"] == []
+
+
+def test_multipage_user_item_and_point_and_post_claim_stamp_order(tmp_path: Path):
+    from frown.headless.protocol import (
+        CMD_GET_STAMP_REWARD,
+        CMD_GET_STAMP_STATUS,
+        CMD_GET_USER_ITEM_AND_POINT_PROTO,
+    )
+
+    # 1. Split one gzipped GetUserItemAndPointProto payload across 2 pages -> must reassemble cleanly!
+    pb = (
+        _pf_varint(1, 777_000)
+        + _pf_bytes(2, _pf_varint(1, 500) + _pf_varint(2, 12_345))
+        + _pf_bytes(3, _pf_varint(1, 0) + _pf_varint(2, 420))
+        + _pf_bytes(4, _pf_varint(1, 8) + _pf_varint(2, 0) + _pf_varint(3, 999))
+    )
+    full_gz = gzip.compress(pb)
+    mid = len(full_gz) // 2
+    chunks = [full_gz[:mid], full_gz[mid:]]
+
+    def mp_handler(cid: int, pl: bytes):
+        assert cid == CMD_GET_USER_ITEM_AND_POINT_PROTO
+        page = struct.unpack_from("<i", pl, 0)[0]
+        return 0, _make_common() + struct.pack("<iii", page, 4500, 2) + encode_bytes_list(chunks[page - 1])
+
+    api_mp = HeadlessApiClient("fake", 34210, transport=FakeTransport(mp_handler))
+    pts = api_mp.get_user_item_and_point()
+    assert pts["zeni"] == 777_000
+    assert pts["paidCC"] == 500 and pts["freeCC"] == 12_345 and pts["cc"] == 12_845
+    assert pts["skipTickets"] == 420
+    assert pts["rareMedals"] == 999
+
+    # 2. run_daily() checks & claims Stamp/Mission Plan rewards AFTER mission claims unlock them!
+    events_log: list[str] = []
+    state = {"missions_claimed": False}
+
+    def daily_handler(cid: int, pl: bytes):
+        if cid == CMD_GET_HOME_INFO:
+            return 0, _make_common() + encode_str("1") + encode_str("Hero") + struct.pack("<qihhhqihh", 0, 10, 10, 10, 1200, 0, 50, 0, 10)
+        if cid == CMD_GET_USER_ITEM_AND_POINT_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(full_gz)
+        if cid == CMD_GET_ITEMS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        if cid == CMD_GET_VERSION:
+            return 0, _make_common() + struct.pack("<iiii", 583654, 583660, 34822, 34822)
+        if cid == CMD_CHECK_NEW_DAY:
+            return 0, _make_common() + struct.pack("<Bii", 1, 1, 1)
+        if cid == CMD_GET_MISSION_REWARD_BULK_PROTO:
+            state["missions_claimed"] = True
+            if "claim" not in events_log:
+                events_log.append("claim")
+            return 0, _make_common()
+        if cid == CMD_GET_STAMP_STATUS:
+            events_log.append("stamp_check")
+            # Reward only becomes available AFTER missions are claimed!
+            has_r = 1 if state["missions_claimed"] else 0
+            entry = struct.pack("<iiiBqqB", 100, 100, 10, 2, 1000, 2000, has_r)
+            return 0, _make_common() + encode_vlong(1) + entry
+        if cid == CMD_GET_STAMP_REWARD:
+            events_log.append("stamp_claim")
+            return 0, _make_common()
+        if cid == CMD_GET_PRESENT_BOX_PROTO:
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+        return 0, _make_common()
+
+    api_d = HeadlessApiClient("fake", 34210, transport=FakeTransport(daily_handler))
+    creds = AccountCredentials(name="d2", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=api_d, story_master_path=tmp_path / "none.json", accounts_dir=tmp_path)
+    out = runner.run_daily(complete_adventures=False, run_delay=0.0)
+    assert out["stamps"]["claimed"] == 1
+    assert events_log == ["claim", "stamp_check", "stamp_claim"]
