@@ -64,6 +64,9 @@ API_VERSION = get_configured_api_version()
 # Login Server status code for outdated API version (live-verified: 501)
 LOGIN_STATUS_API_VERSION_UNMATCHED = 501
 
+# Game Server ClientRequest.VERSION_UP_ERROR_CODES (live-verified: 32752=ROM version, 32753=master/asset version)
+VERSION_UP_STATUSES = (32752, 32753)
+
 # Login Server cmdIds (Scream.Login.Api)
 CMD_LOGIN_REQUEST_LOGIN = 0x0000
 CMD_LOGIN_REQUEST_LOGIN_ID_WITH_SNS = 0x0001
@@ -609,6 +612,23 @@ class HeadlessApiClient:
         self.port = port
         self.uid = uid
         self.sock = transport if transport is not None else CodebookSocket(host, port, timeout=timeout)
+        self._refreshing_version = False
+
+    def _rpc(self, cmd_id: int, payload: bytes = b"") -> tuple[int, bytes]:
+        """Send a game RPC; auto-refresh ResourceVersion via CheckNewDay once on 32752/32753."""
+        st, body = self.sock.rpc(cmd_id, payload)
+        if (
+            st in VERSION_UP_STATUSES
+            and not self._refreshing_version
+            and cmd_id not in (CMD_HELLO, CMD_CREATE_USER, CMD_LOGIN_USER, CMD_GET_VERSION, CMD_CHECK_NEW_DAY)
+        ):
+            self._refreshing_version = True
+            try:
+                self.check_new_day_info()
+            finally:
+                self._refreshing_version = False
+            st, body = self.sock.rpc(cmd_id, payload)
+        return st, body
 
     def close(self) -> None:
         self.sock.close()
@@ -785,14 +805,24 @@ class HeadlessApiClient:
         return st
 
     def get_version_info(self) -> dict[str, int]:
-        """Call GetVersion (0x1001) and return live `(master, asset, sound)` resource versions."""
+        """Call GetVersion (0x1001) and return live `(master, asset, android_rom, ios_rom)` versions."""
         st, body = self.sock.rpc(CMD_GET_VERSION, b"")
-        master = asset = sound = 0
+        master = asset = android_rom = ios_rom = 0
         if st == 0 and len(body) >= 10:
             _common, pos = parse_common(body, 0)
-            if pos + 12 <= len(body):
-                master, asset, sound = struct.unpack_from("<iii", body, pos)
-        return {"status": st, "master": master, "asset": asset, "sound": sound}
+            if pos + 16 <= len(body):
+                master, asset, android_rom, ios_rom = struct.unpack_from("<iiii", body, pos)
+            elif pos + 12 <= len(body):
+                master, asset, android_rom = struct.unpack_from("<iii", body, pos)
+                ios_rom = android_rom
+        return {
+            "status": st,
+            "master": master,
+            "asset": asset,
+            "android_rom": android_rom,
+            "ios_rom": ios_rom,
+            "sound": android_rom,  # legacy key alias
+        }
 
     def get_version(self) -> int:
         return int(self.get_version_info()["status"])
@@ -831,15 +861,15 @@ class HeadlessApiClient:
         """Run CheckNewDay (0x1011) with live ResourceVersion from GetVersion (0x1001)."""
         if resource_version is None:
             ver = self.get_version_info()
-            resource_version = (ver["master"], ver["asset"], ver["sound"], -1)
-        master, asset, sound, lang_ver = resource_version
+            resource_version = (ver["master"], ver["asset"], ver["android_rom"], ver["ios_rom"])
+        master, asset, android_rom, ios_rom = resource_version
         payload = struct.pack(
             "<qiiii",
             nonce if nonce is not None else _now_ms(),
             int(master),
             int(asset),
-            int(sound),
-            int(lang_ver),
+            int(android_rom),
+            int(ios_rom),
         )
         st, body = self.sock.rpc(CMD_CHECK_NEW_DAY, payload)
         if st != 0:
@@ -866,7 +896,7 @@ class HeadlessApiClient:
     def has_bnid(self, code: str, *, rom_region: int = ROM_REGION_WW) -> dict[str, Any]:
         """Check whether a Bandai Namco ID OAuth code is already linked (HasBnId 0xB011)."""
         payload = bytes([rom_region & 0xFF]) + encode_str(code)
-        st, body = self.sock.rpc(CMD_HAS_BN_ID, payload)
+        st, body = self._rpc(CMD_HAS_BN_ID, payload)
         if st != 0:
             raise CodebookError(f"HasBnId failed status={st}", cmd_id=CMD_HAS_BN_ID, status=st)
         common, pos = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -883,7 +913,7 @@ class HeadlessApiClient:
     def register_bnid(self, code: str, *, rom_region: int = ROM_REGION_WW) -> dict[str, Any]:
         """Link the currently logged-in account to a Bandai Namco ID (RegisterBnId 0xB006)."""
         payload = bytes([rom_region & 0xFF]) + encode_str(code)
-        st, body = self.sock.rpc(CMD_REGISTER_BN_ID, payload)
+        st, body = self._rpc(CMD_REGISTER_BN_ID, payload)
         if st != 0:
             raise CodebookError(f"RegisterBnId failed status={st}", cmd_id=CMD_REGISTER_BN_ID, status=st)
         common, _ = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -892,7 +922,7 @@ class HeadlessApiClient:
     def unregister_bnid(self, *, rom_region: int = ROM_REGION_WW) -> dict[str, Any]:
         """Unlink Bandai Namco ID from the currently logged-in account (UnregisterBnId 0xB007)."""
         payload = bytes([rom_region & 0xFF])
-        st, body = self.sock.rpc(CMD_UNREGISTER_BN_ID, payload)
+        st, body = self._rpc(CMD_UNREGISTER_BN_ID, payload)
         if st != 0:
             raise CodebookError(f"UnregisterBnId failed status={st}", cmd_id=CMD_UNREGISTER_BN_ID, status=st)
         common, _ = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -901,11 +931,7 @@ class HeadlessApiClient:
     # ------------------------------------------------------------------ state inspection RPCs
 
     def get_home_info(self) -> dict[str, Any]:
-        st, body = self.sock.rpc(CMD_GET_HOME_INFO, b"")
-        if st == 32753:
-            # Resource version / daily reset out of sync — auto-refresh via CheckNewDay + live GetVersion once
-            self.check_new_day_info()
-            st, body = self.sock.rpc(CMD_GET_HOME_INFO, b"")
+        st, body = self._rpc(CMD_GET_HOME_INFO, b"")
         if st != 0:
             raise CodebookError(f"GetHomeInfo failed status={st}", cmd_id=CMD_GET_HOME_INFO, status=st)
         common, pos = parse_common(body, 0)
@@ -929,7 +955,7 @@ class HeadlessApiClient:
         }
 
     def get_user_item_and_point(self) -> dict[str, Any]:
-        st, body = self.sock.rpc(CMD_GET_USER_ITEM_AND_POINT_PROTO, struct.pack("<i", 1))
+        st, body = self._rpc(CMD_GET_USER_ITEM_AND_POINT_PROTO, struct.pack("<i", 1))
         if st != 0:
             raise CodebookError(
                 f"GetUserItemAndPointProto failed status={st}",
@@ -1016,7 +1042,7 @@ class HeadlessApiClient:
                 + b"".join(encode_str(k) for k in value_keys)
                 + struct.pack("<i", page)
             )
-            st, body = self.sock.rpc(CMD_GET_ITEMS_PROTO, payload)
+            st, body = self._rpc(CMD_GET_ITEMS_PROTO, payload)
             if st != 0:
                 raise CodebookError(f"GetItemsProto(page={page}) failed status={st}", cmd_id=CMD_GET_ITEMS_PROTO, status=st)
             _common, pos = parse_common(body, 0)
@@ -1129,7 +1155,7 @@ class HeadlessApiClient:
         page = 1
         last_page = 1
         while page <= last_page and page <= 30:
-            st, body = self.sock.rpc(CMD_GET_STORY_MODE_STATUS_PROTO, struct.pack("<i", page))
+            st, body = self._rpc(CMD_GET_STORY_MODE_STATUS_PROTO, struct.pack("<i", page))
             if st != 0:
                 raise CodebookError(
                     f"GetStoryModeStatusProto(page={page}) failed status={st}",
@@ -1151,7 +1177,7 @@ class HeadlessApiClient:
         page = 1
         last_page = 1
         while page <= last_page and page <= max_pages:
-            st, body = self.sock.rpc(CMD_GET_STORY_INFO_PROTO, struct.pack("<Bi", int(story_type) & 0xFF, page))
+            st, body = self._rpc(CMD_GET_STORY_INFO_PROTO, struct.pack("<Bi", int(story_type) & 0xFF, page))
             if st != 0:
                 if page == 1:
                     raise CodebookError(
@@ -1209,7 +1235,7 @@ class HeadlessApiClient:
             int(simple_battle),
             nonce if nonce is not None else _now_ms(),
         )
-        st, body = self.sock.rpc(CMD_PLAY_STORY_BATTLE, payload)
+        st, body = self._rpc(CMD_PLAY_STORY_BATTLE, payload)
         if st != 0:
             return {"ok": False, "status": st, "sessionKey": None, "common": {}}
         common, pos = parse_common(body, 0)
@@ -1225,7 +1251,7 @@ class HeadlessApiClient:
 
     def upload_mission_progress(self, payload_gz: bytes, *, page: int = 1) -> dict[str, Any]:
         req = struct.pack("<i", int(page)) + encode_bytes_list(payload_gz)
-        st, body = self.sock.rpc(CMD_UPLOAD_MISSION_PROGRESS_PROTO, req)
+        st, body = self._rpc(CMD_UPLOAD_MISSION_PROGRESS_PROTO, req)
         common, _ = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
         return {"ok": st == 0, "status": st, "common": common}
 
@@ -1244,7 +1270,7 @@ class HeadlessApiClient:
             + encode_str(session_key)
             + struct.pack("<iq", int(mission_upload_page_cnt), nonce if nonce is not None else _now_ms())
         )
-        st, body = self.sock.rpc(CMD_GET_RESULT_STORY_BATTLE_PROTO, payload)
+        st, body = self._rpc(CMD_GET_RESULT_STORY_BATTLE_PROTO, payload)
         if st != 0:
             return {"ok": False, "status": st, "common": {}, "resultBytes": 0}
         common, pos = parse_common(body, 0)
@@ -1266,7 +1292,7 @@ class HeadlessApiClient:
             + b"".join(struct.pack("<i", int(s)) for s in story_ids)
             + struct.pack("<q", nonce if nonce is not None else _now_ms())
         )
-        st, body = self.sock.rpc(CMD_UPDATE_RAID_STORY_STATUS_PROTO, payload)
+        st, body = self._rpc(CMD_UPDATE_RAID_STORY_STATUS_PROTO, payload)
         common, _ = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
         return {"ok": st == 0, "status": st, "common": common}
 
@@ -1362,7 +1388,7 @@ class HeadlessApiClient:
             parts.append(encode_vlong(3))
             parts.append(struct.pack("<qqq", -1, -1, -1))
         parts.append(struct.pack("<iq", int(theme_tag_element_id), nonce if nonce is not None else _now_ms()))
-        st, body = self.sock.rpc(CMD_UPDATE_PARTY_INFO, b"".join(parts))
+        st, body = self._rpc(CMD_UPDATE_PARTY_INFO, b"".join(parts))
         if st != 0:
             raise CodebookError(f"UpdatePartyInfo failed status={st}", cmd_id=CMD_UPDATE_PARTY_INFO, status=st)
         common, _ = parse_common(body, 0) if len(body) >= 10 else ({}, 0)
@@ -1391,14 +1417,14 @@ class HeadlessApiClient:
         """
         out: dict[str, int] = {}
         try:
-            st, body = self.sock.rpc(CMD_GET_COMPLETED_MISSION_PROTO, struct.pack("<Bi", 0, 1))
+            st, body = self._rpc(CMD_GET_COMPLETED_MISSION_PROTO, struct.pack("<Bi", 0, 1))
             out["completed"] = len(body) if st == 0 else -st
         except Exception:
             out["completed"] = -1
         for mt in (0, 1, 10):
             try:
                 pl = encode_vlong(1) + struct.pack("<ii", mt, 1)
-                st, body = self.sock.rpc(CMD_GET_MISSION_INFO_PROTO, pl)
+                st, body = self._rpc(CMD_GET_MISSION_INFO_PROTO, pl)
                 out[f"mt_{mt}"] = len(body) if st == 0 else -st
             except Exception:
                 out[f"mt_{mt}"] = -1
@@ -1412,7 +1438,7 @@ class HeadlessApiClient:
         nonce: int | None = None,
     ) -> dict[str, Any]:
         payload = struct.pack("<iiq", int(banner_id), int(mission_type), nonce if nonce is not None else _now_ms())
-        st, body = self.sock.rpc(CMD_GET_MISSION_REWARD_BULK_PROTO, payload)
+        st, body = self._rpc(CMD_GET_MISSION_REWARD_BULK_PROTO, payload)
         if st != 0:
             return {"ok": False, "status": st, "resultBytes": 0}
         common, pos = parse_common(body, 0)
@@ -1429,7 +1455,7 @@ class HeadlessApiClient:
         page = 1
         last_page = 1
         while page <= last_page and page <= max_pages:
-            st, body = self.sock.rpc(CMD_GET_PRESENT_BOX_PROTO, struct.pack("<i", page))
+            st, body = self._rpc(CMD_GET_PRESENT_BOX_PROTO, struct.pack("<i", page))
             if st != 0:
                 break
             _common, pos = parse_common(body, 0)
@@ -1457,7 +1483,7 @@ class HeadlessApiClient:
             + b"".join(struct.pack("<q", int(pid)) for pid in present_ids)
             + struct.pack("<q", nonce if nonce is not None else _now_ms())
         )
-        st, body = self.sock.rpc(CMD_RECEIVE_PRESENT_BOX_PROTO, payload)
+        st, body = self._rpc(CMD_RECEIVE_PRESENT_BOX_PROTO, payload)
         common, _ = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
         return {"ok": st == 0, "status": st, "claimed": len(present_ids) if st == 0 else 0, "common": common}
 
@@ -1465,7 +1491,7 @@ class HeadlessApiClient:
 
     def get_stamp_status(self) -> list[dict[str, Any]]:
         """Query GetStampStatus (0x1562) and decode active stamp/mission-plan groups."""
-        st, body = self.sock.rpc(CMD_GET_STAMP_STATUS, b"")
+        st, body = self._rpc(CMD_GET_STAMP_STATUS, b"")
         if st != 0 or len(body) < 10:
             return []
         _common, pos = parse_common(body, 0)
@@ -1496,7 +1522,7 @@ class HeadlessApiClient:
     def claim_stamp_reward(self, mission_plan_group_id: int, *, nonce: int | None = None) -> dict[str, Any]:
         """Claim available Stamp card rewards via GetStampReward (0x1561)."""
         payload = struct.pack("<qi", nonce if nonce is not None else _now_ms(), int(mission_plan_group_id))
-        st, body = self.sock.rpc(CMD_GET_STAMP_REWARD, payload)
+        st, body = self._rpc(CMD_GET_STAMP_REWARD, payload)
         common, pos = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
         return {
             "ok": st == 0,
@@ -1508,7 +1534,7 @@ class HeadlessApiClient:
 
     def get_dispatch_info(self, *, ignore_resource_version_check: int = 1) -> dict[str, Any]:
         """Query GetDispatchInfo (0x1451) and decode all adventure slots (live-verified 33B layout)."""
-        st, body = self.sock.rpc(CMD_GET_DISPATCH_INFO, bytes([ignore_resource_version_check & 0xFF]))
+        st, body = self._rpc(CMD_GET_DISPATCH_INFO, bytes([ignore_resource_version_check & 0xFF]))
         if st != 0 or len(body) < 10:
             return {"ok": False, "status": st, "serverTime": 0, "lines": [], "readyIds": [], "timeSaveRemaining": 0}
         common, pos = parse_common(body, 0)
@@ -1578,7 +1604,7 @@ class HeadlessApiClient:
             + b"".join(struct.pack("<h", int(x)) for x in ts_list)
             + struct.pack("<q", nonce if nonce is not None else _now_ms())
         )
-        st, body = self.sock.rpc(CMD_COMPLETE_DISPATCH_PROTO, payload)
+        st, body = self._rpc(CMD_COMPLETE_DISPATCH_PROTO, payload)
         common, _ = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
         return {"ok": st == 0, "status": st, "completed": len(dl_ids) if st == 0 else 0, "common": common}
 

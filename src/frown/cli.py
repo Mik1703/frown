@@ -160,7 +160,8 @@ def _format_error(exc: Exception) -> str:
             30101: "Out of Energy (stopped safely with 0 CC spent).",
             30102: "Out of Energy (stopped safely with 0 CC spent).",
             30103: "Out of Energy (stopped safely with 0 CC spent).",
-            32753: "Resource version out of sync — run `checkin` to refresh.",
+            32752: "Account version out of sync with the latest game update — retry or run `checkin` to refresh.",
+            32753: "Game data version out of sync — retry or run `checkin` to refresh.",
         }
         if st in hints:
             return f"{hints[st]} (status={st})"

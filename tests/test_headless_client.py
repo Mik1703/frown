@@ -976,28 +976,31 @@ def test_event_master_join_and_roster_aware_staging(tmp_path):
 def test_guest_ally_15017_solo_fallback_and_32753_auto_refresh(tmp_path):
     from frown.headless.protocol import CMD_GET_STORY_INFO_PROTO, CMD_UPDATE_PARTY_INFO
 
-    # 1. GetHomeInfo auto-recovers from status=32753 by calling CheckNewDay + GetVersion once
-    home_calls = {"n": 0, "checked": 0}
+    # 1. GetHomeInfo auto-recovers from BOTH status=32752 (ROM version) and status=32753 (master/asset version)
+    for err_code in (32752, 32753):
+        home_calls = {"n": 0, "checked": 0, "sent_rv": None}
 
-    def h_32753(cid: int, pl: bytes):
-        if cid == CMD_GET_HOME_INFO:
-            home_calls["n"] += 1
-            if home_calls["n"] == 1:
-                return 32753, b""
-            return 0, _make_common() + encode_str("999") + encode_str("Hero") + struct.pack(
-                "<qihhhqihh", 0, 155, 10, 10, 1200, 0, 1592, 0, 10
-            )
-        if cid == CMD_GET_VERSION:
-            return 0, _make_common() + struct.pack("<iii", 581807, 582510, 34822)
-        if cid == CMD_CHECK_NEW_DAY:
-            home_calls["checked"] += 1
-            return 0, _make_common() + struct.pack("<Bii", 1, 2, 1)
-        return 0, _make_common()
+        def h_ver_up(cid: int, pl: bytes, _err=err_code, _hc=home_calls):
+            if cid == CMD_GET_HOME_INFO:
+                _hc["n"] += 1
+                if _hc["n"] == 1:
+                    return _err, b""
+                return 0, _make_common() + encode_str("999") + encode_str("Hero") + struct.pack(
+                    "<qihhhqihh", 0, 155, 10, 10, 1200, 0, 1592, 0, 10
+                )
+            if cid == CMD_GET_VERSION:
+                return 0, _make_common() + struct.pack("<iiii", 583654, 583660, 34822, 34822)
+            if cid == CMD_CHECK_NEW_DAY:
+                _hc["checked"] += 1
+                _hc["sent_rv"] = struct.unpack_from("<iiii", pl, 8)
+                return 0, _make_common() + struct.pack("<Bii", 1, 2, 1)
+            return 0, _make_common()
 
-    api_h = HeadlessApiClient("fake", 34210, transport=FakeTransport(h_32753))
-    info = api_h.get_home_info()
-    assert home_calls["checked"] == 1
-    assert info["zlv"] == 155 and info["subtank"] == 1592
+        api_h = HeadlessApiClient("fake", 34210, transport=FakeTransport(h_ver_up))
+        info = api_h.get_home_info()
+        assert home_calls["checked"] == 1
+        assert home_calls["sent_rv"] == (583654, 583660, 34822, 34822)
+        assert info["zlv"] == 155 and info["subtank"] == 1592
 
     # 2. bel=2 stage with guest ally (like 30294003): 2-fighter deploy returns 15017 -> solo [191] succeeds!
     master_rows = [[30294003, 1, 0, 6, 2, -1, -1, 5, 191, -1, -1, 0, 0, 0, -1, -1, 1]]
