@@ -17,7 +17,7 @@ from .codec import (
     filter_story_stages,
 )
 from .master_sync import sync_masters_from_cdn
-from .protocol import CodebookError, HeadlessApiClient
+from .protocol import CodebookError, HeadlessApiClient, resolve_platform_id
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_STORY_MASTER = REPO_ROOT / "data" / "api" / "story_master_dump.json"
@@ -225,6 +225,7 @@ class HeadlessRunner:
                 self.creds.key,
                 region=self.creds.region,
                 lang=self.creds.lang,
+                platform_id=resolve_platform_id(self.creds.platform),
                 platform_user_id=self.creds.platform_user_id,
                 country=self.creds.country,
                 currency=self.creds.currency,
@@ -319,6 +320,7 @@ class HeadlessRunner:
 
         return {
             "account": self.creds.name,
+            "platform": self.creds.platform,
             "uid": self.api.uid or self.creds.uid,
             "playerId": home.get("playerId"),
             "playerName": home.get("playerName"),

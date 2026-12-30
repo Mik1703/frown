@@ -23,7 +23,14 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
-from .protocol import HeadlessApiClient, LoginApiClient, ROM_REGION_WW, SNS_BNID
+from .protocol import (
+    HeadlessApiClient,
+    LoginApiClient,
+    ROM_REGION_WW,
+    SNS_BNID,
+    normalize_platform,
+    resolve_platform_id,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_ACCOUNTS_DIR = REPO_ROOT / "accounts"
@@ -33,6 +40,13 @@ BNID_REDIRECT_URI = "https://dble.bn-ent.net/"
 CAPY_BASE_URL = "https://li2vou0jaeghu5al.dblgnds.channel.or.jp/login.php"
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _generate_platform_user_id(platform: str) -> str:
+    """Generate a platform-appropriate device identifier (`String50`)."""
+    if normalize_platform(platform) == "ios":
+        return str(uuid.uuid4()).upper()
+    return secrets.token_hex(8)
 
 
 @dataclass
@@ -45,6 +59,7 @@ class AccountCredentials:
     uid: int = 0
     player_id: str = ""
     player_name: str = ""
+    platform: str = "android"
     platform_user_id: str = ""
     country: str = "US"
     currency: str = "USD"
@@ -52,8 +67,9 @@ class AccountCredentials:
     auth_source: str = ""
 
     def __post_init__(self) -> None:
+        self.platform = normalize_platform(self.platform)
         if not self.platform_user_id:
-            self.platform_user_id = secrets.token_hex(8)
+            self.platform_user_id = _generate_platform_user_id(self.platform)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,6 +87,7 @@ class AccountCredentials:
             uid=int(data.get("uid") or 0),
             player_id=str(data.get("player_id") or ""),
             player_name=str(data.get("player_name") or ""),
+            platform=normalize_platform(data.get("platform")),
             platform_user_id=str(data.get("platform_user_id") or ""),
             country=str(data.get("country") or "US"),
             currency=str(data.get("currency") or "USD"),
@@ -180,6 +197,7 @@ def import_bnid_account(
     name: str,
     code_or_url: str,
     *,
+    platform: str = "android",
     accounts_dir: Path | None = None,
     rom_region: int = ROM_REGION_WW,
     login_client: LoginApiClient | None = None,
@@ -190,6 +208,7 @@ def import_bnid_account(
     followed by `GetTakeOverUserStatus` (`RequestLoginId 0x0003`, fresh `newGuid`/`newKey`) on one
     open LoginAPI connection.
     """
+    plat = normalize_platform(platform)
     code = extract_bnid_code(code_or_url)
     if login_client is not None:
         res = login_client.transfer_with_sns(SNS_BNID, code, "", rom_region=rom_region)
@@ -205,7 +224,8 @@ def import_bnid_account(
         uid=int(res.get("uid") or 0),
         player_id=str(res.get("playerId") or ""),
         player_name=str(res.get("playerName") or ""),
-        platform_user_id=secrets.token_hex(8),
+        platform=plat,
+        platform_user_id=_generate_platform_user_id(plat),
         bnid_linked=True,
         auth_source="bnid",
     )
@@ -268,15 +288,17 @@ def parse_capy_payload(raw_text: str) -> dict[str, Any]:
     }
 
 
-def generate_fresh_identity(name: str, *, lang: str = "en") -> dict[str, Any]:
+def generate_fresh_identity(name: str, *, lang: str = "en", platform: str = "android") -> dict[str, Any]:
     """Generate a brand-new `(guid, key, platform_user_id)` and its official Capy URL."""
+    plat = normalize_platform(platform)
     guid_str = str(uuid.uuid4())
     key_str = str(uuid.uuid4())
     return {
         "name": name,
         "guid": guid_str,
         "key": key_str,
-        "platform_user_id": secrets.token_hex(8),
+        "platform": plat,
+        "platform_user_id": _generate_platform_user_id(plat),
         "capy_url": build_capy_url(guid_str, lang=lang),
     }
 
@@ -287,13 +309,15 @@ def create_account_from_capy(
     key: str,
     capy_payload: str,
     *,
+    platform: str = "android",
     platform_user_id: str | None = None,
     lang: str = "EN",
     accounts_dir: Path | None = None,
 ) -> tuple[AccountCredentials, HeadlessApiClient]:
     """Submit user-solved Capy payload -> RequestLogin -> Hello -> CreateUser, saving credentials."""
+    plat = normalize_platform(platform)
     parsed = parse_capy_payload(capy_payload)
-    puid = platform_user_id or secrets.token_hex(8)
+    puid = platform_user_id or _generate_platform_user_id(plat)
     api = HeadlessApiClient.connect_and_create(
         guid,
         key,
@@ -301,6 +325,7 @@ def create_account_from_capy(
         parsed["s"],
         region=parsed["region"],
         lang=lang,
+        platform_id=resolve_platform_id(plat),
         platform_user_id=puid,
     )
     creds = AccountCredentials(
@@ -310,6 +335,7 @@ def create_account_from_capy(
         region=parsed["region"],
         lang=lang,
         uid=api.uid,
+        platform=plat,
         platform_user_id=puid,
         bnid_linked=False,
         auth_source="guest",
@@ -322,9 +348,11 @@ def import_ecd_file(
     name: str,
     ecd_path: str | Path,
     *,
+    platform: str = "android",
     accounts_dir: Path | None = None,
 ) -> AccountCredentials:
     """Import an existing DBL `ecd1bb8b626d380e93748523485ef051` save file (bitwise-NOT JSON)."""
+    plat = normalize_platform(platform)
     raw = Path(ecd_path).read_bytes()
     decoded = bytes(b ^ 0xFF for b in raw).decode("utf-8")
     obj = json.loads(decoded)
@@ -337,6 +365,7 @@ def import_ecd_file(
         uid=int(obj.get("uid_") or 0),
         player_id=str(obj.get("playerId_") or ""),
         player_name=str(obj.get("playerName_") or ""),
+        platform=plat,
         bnid_linked=None,
         auth_source="ecd",
     )

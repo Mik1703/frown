@@ -70,7 +70,10 @@ from frown.headless.protocol import (
     LoginApiClient,
     ROM_REGION_WW,
     TransferCooldownError,
+    VALID_PLATFORMS,
     get_configured_api_version,
+    normalize_platform,
+    platform_label,
     save_api_version,
 )
 from frown.headless.runner import SPEED_PRESETS, HeadlessRunner
@@ -248,11 +251,11 @@ def render_status_card(st: dict[str, Any], *, out: Console = console) -> None:
         "Bandai ID",
         _fmt_bnid_status(st.get("bnidLinked"), st.get("authSource")),
     )
-
+    plat_txt = platform_label(st.get("platform"))
     out.print(
         Panel(
             grid,
-            title=f"[bold]FROWN[/bold] · [cyan]{acc}[/cyan]",
+            title=f"[bold]FROWN[/bold] · [cyan]{acc}[/cyan] [dim]({plat_txt})[/dim]",
             border_style="bright_blue",
             box=box.ROUNDED,
             expand=False,
@@ -274,17 +277,20 @@ def render_accounts_table(
     tbl.add_column("Alias", style="bold white")
     tbl.add_column("IGN")
     tbl.add_column("Player ID", style="dim")
+    tbl.add_column("OS", justify="center")
     tbl.add_column("Bandai ID", justify="center")
     tbl.add_column("Region", justify="center")
     tbl.add_column("GUID", style="dim")
 
     for a in accounts:
         mark = "[green]●[/green]" if a.name == active_name else ""
+        os_badge = "[bright_cyan]iOS[/bright_cyan]" if a.platform == "ios" else "Android"
         tbl.add_row(
             mark,
             a.name,
             a.player_name or "-",
             a.player_id or "-",
+            os_badge,
             _fmt_bnid_status(a.bnid_linked, a.auth_source, compact=True),
             a.region,
             a.guid,
@@ -301,8 +307,8 @@ def render_help(*, out: Console = console) -> None:
         ("accounts", "List all saved accounts & Bandai ID link status"),
         ("use <name>", "Switch active account in this terminal"),
         ("logout", "Deselect the active account in this terminal"),
-        ("new <name> [--player-name IGN] [--farm]", "Create a fresh account (official Capy popup + auto tutorial)"),
-        ("login <name>", "Import an existing account via official Bandai Namco ID"),
+        ("new <name> [--platform android|ios] [--player-name IGN] [--farm]", "Create a fresh account (official Capy popup + auto tutorial)"),
+        ("login <name> [--platform android|ios]", "Import an existing account via official Bandai Namco ID"),
         ("link", "Link the active account to a Bandai Namco ID"),
         ("unlink [--yes]", "Unlink Bandai Namco ID from the active account"),
         ("delete <name> [--yes]", "Remove a saved local account file (does not delete server data)"),
@@ -489,6 +495,7 @@ class FrownController:
         *,
         player_name: str = "FrownBot",
         lang: str = "EN",
+        platform: str = "android",
         skip_tutorial: bool = False,
         farm_after: bool = False,
         speed: str = "fast",
@@ -497,6 +504,7 @@ class FrownController:
         overwrite: bool = False,
     ) -> int:
         self._guard_new_alias(name, overwrite=overwrite)
+        plat = normalize_platform(platform)
         clean_ign = (player_name or "FrownBot").strip()
         if not clean_ign:
             raise ValueError("--player-name cannot be empty.")
@@ -506,8 +514,8 @@ class FrownController:
         if farm_after and skip_tutorial:
             raise ValueError("Cannot combine `--farm` with `--skip-tutorial` (tutorial must finish before Story Farm).")
 
-        ident = generate_fresh_identity(name, lang=lang.lower())
-        console.print(f"[dim]Generated fresh GUID: {ident['guid']}[/dim]")
+        ident = generate_fresh_identity(name, lang=lang.lower(), platform=plat)
+        console.print(f"[dim]Generated fresh GUID ({platform_label(plat)}): {ident['guid']}[/dim]")
         raw_capy = _obtain_capy_payload(ident["capy_url"], no_window=no_window, explicit=capy_payload)
         with console.status("[cyan]Creating account on Bandai servers...[/cyan]", spinner="dots"):
             creds, api = create_account_from_capy(
@@ -515,12 +523,16 @@ class FrownController:
                 ident["guid"],
                 ident["key"],
                 raw_capy,
+                platform=plat,
                 platform_user_id=ident["platform_user_id"],
                 lang=lang.upper(),
                 accounts_dir=self.accounts_dir,
             )
         self.active_account = creds.name
-        console.print(f"[green]Account created![/green] alias=[bold]{creds.name}[/bold] uid={creds.uid} region={creds.region}")
+        console.print(
+            f"[green]Account created![/green] alias=[bold]{creds.name}[/bold] "
+            f"os={platform_label(creds.platform)} uid={creds.uid} region={creds.region}"
+        )
         try:
             if not skip_tutorial:
                 with console.status("[cyan]Completing tutorial headlessly (0 CC spent)...[/cyan]", spinner="dots"):
@@ -545,18 +557,36 @@ class FrownController:
         self,
         name: str,
         *,
+        platform: str = "android",
         no_window: bool = False,
         code: str | None = None,
         overwrite: bool = False,
+        yes: bool = False,
     ) -> int:
         self._guard_new_alias(name, overwrite=overwrite)
+        plat = normalize_platform(platform)
+        plat_name = platform_label(plat)
+        if not yes and not code:
+            warn_lines = [
+                f"[bold]Transferring an existing account ({plat_name})[/bold]",
+                "• Logging in via Bandai Namco ID moves the save to this PC — your phone will be logged out (CR901006).",
+                "• Bandai's 24-hour transfer cooldown will start before you can transfer back to your phone.",
+                f"• Selected OS is [bold]{plat_name}[/bold]. If this does not match your phone's OS, your Chrono Crystals will reset to 0.",
+            ]
+            if plat == "ios":
+                warn_lines.append("• [bold yellow]Global iOS support is in beta[/bold yellow] — test on a throwaway account first.")
+            console.print(Panel("\n".join(warn_lines), border_style="yellow", box=box.ROUNDED, expand=False))
+            if not _confirm("Continue to Bandai Namco ID login?"):
+                console.print("[dim]Cancelled.[/dim]")
+                return 0
         raw_code = _obtain_bnid_code(no_window=no_window, explicit=code, purpose="login")
         with console.status("[cyan]Transferring account via Bandai Namco ID...[/cyan]", spinner="dots"):
-            creds = import_bnid_account(name, raw_code, accounts_dir=self.accounts_dir)
+            creds = import_bnid_account(name, raw_code, platform=plat, accounts_dir=self.accounts_dir)
         self.active_account = creds.name
         console.print(
             f"[green]Logged in & saved[/green] [bold]{creds.name}[/bold] "
-            f"(IGN={creds.player_name or '-'}, ID={creds.player_id or '-'}, region={creds.region}, Bandai ID linked)"
+            f"(IGN={creds.player_name or '-'}, ID={creds.player_id or '-'}, "
+            f"OS={platform_label(creds.platform)}, region={creds.region}, Bandai ID linked)"
         )
         return self.do_status(creds.name)
 
@@ -617,14 +647,18 @@ class FrownController:
         console.print(f"[red]Unlink failed: {res}[/red]")
         return 1
 
-    def do_import_ecd(self, name: str, file_path: str, *, overwrite: bool = False) -> int:
+    def do_import_ecd(self, name: str, file_path: str, *, platform: str = "android", overwrite: bool = False) -> int:
         self._guard_new_alias(name, overwrite=overwrite)
+        plat = normalize_platform(platform)
         p = Path(file_path)
         if not p.is_file():
             raise ValueError(f"Save file not found: {file_path}")
-        creds = import_ecd_file(name, p, accounts_dir=self.accounts_dir)
+        creds = import_ecd_file(name, p, platform=plat, accounts_dir=self.accounts_dir)
         self.active_account = creds.name
-        console.print(f"[green]Imported[/green] [bold]{creds.name}[/bold] (IGN={creds.player_name or '-'}, ID={creds.player_id or '-'})")
+        console.print(
+            f"[green]Imported[/green] [bold]{creds.name}[/bold] "
+            f"(IGN={creds.player_name or '-'}, ID={creds.player_id or '-'}, OS={platform_label(creds.platform)})"
+        )
         return 0
 
     def do_add(
@@ -635,10 +669,12 @@ class FrownController:
         *,
         region: str = "EU",
         lang: str = "EN",
+        platform: str = "android",
         player_name: str = "",
         overwrite: bool = False,
     ) -> int:
         self._guard_new_alias(name, overwrite=overwrite)
+        plat = normalize_platform(platform)
         clean_guid = validate_uuid_str(guid, "guid")
         clean_key = validate_uuid_str(key, "key")
         creds = AccountCredentials(
@@ -647,13 +683,14 @@ class FrownController:
             key=clean_key,
             region=region,
             lang=lang,
+            platform=plat,
             player_name=player_name,
             bnid_linked=None,
             auth_source="manual",
         )
         p = save_account(creds, accounts_dir=self.accounts_dir)
         self.active_account = creds.name
-        console.print(f"[green]Saved[/green] [bold]{creds.name}[/bold] -> {p}")
+        console.print(f"[green]Saved[/green] [bold]{creds.name}[/bold] ({platform_label(plat)}) -> {p}")
         return 0
 
     def do_tutorial(self, account: str | None = None, *, player_name: str = "FrownBot") -> int:
@@ -1198,6 +1235,7 @@ def build_parser() -> argparse.ArgumentParser:
     nw.add_argument("name", help="Alias for the new account")
     nw.add_argument("--player-name", default="FrownBot", help="In-game name (max 10 chars)")
     nw.add_argument("--lang", default="EN")
+    nw.add_argument("--platform", choices=list(VALID_PLATFORMS), default="android", help="Target OS profile: android (default) or ios (beta)")
     nw.add_argument("--skip-tutorial", action="store_true", help="Stop after CreateUser without running tutorial")
     nw.add_argument("--farm", action="store_true", help="Immediately farm story after tutorial completes")
     nw.add_argument("--speed", choices=sorted(SPEED_PRESETS.keys()), default="fast")
@@ -1208,8 +1246,10 @@ def build_parser() -> argparse.ArgumentParser:
     # login (Bandai Namco ID)
     lg = sub.add_parser("login", help="Import an existing account via official Bandai Namco ID")
     lg.add_argument("name", help="Alias to save the account under")
+    lg.add_argument("--platform", choices=list(VALID_PLATFORMS), default="android", help="Account OS: android (default) or ios (beta — must match phone OS)")
     lg.add_argument("--no-window", action="store_true", help="Print official URL and prompt for paste")
     lg.add_argument("--code", help="Optional redirected URL or OAuth code")
+    lg.add_argument("-y", "--yes", action="store_true", help="Skip the existing-account transfer warning prompt")
     lg.add_argument("--overwrite", action="store_true", help="Overwrite an existing alias if present")
 
     # link / unlink (Bandai Namco ID)
@@ -1230,6 +1270,7 @@ def build_parser() -> argparse.ArgumentParser:
     ie = sub.add_parser("import-ecd", help="Import a local ecd1bb8b... save file")
     ie.add_argument("name", help="Alias to save under")
     ie.add_argument("file", help="Path to ecd1bb8b626d380e93748523485ef051")
+    ie.add_argument("--platform", choices=list(VALID_PLATFORMS), default="android")
     ie.add_argument("--overwrite", action="store_true", help="Overwrite an existing alias if present")
 
     # add
@@ -1239,6 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
     ad.add_argument("--key", required=True)
     ad.add_argument("--region", default="EU")
     ad.add_argument("--lang", default="EN")
+    ad.add_argument("--platform", choices=list(VALID_PLATFORMS), default="android")
     ad.add_argument("--player-name", default="")
     ad.add_argument("--overwrite", action="store_true", help="Overwrite an existing alias if present")
 
@@ -1359,6 +1401,7 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             args.name,
             player_name=args.player_name,
             lang=args.lang,
+            platform=args.platform,
             skip_tutorial=args.skip_tutorial,
             farm_after=args.farm,
             speed=args.speed,
@@ -1367,7 +1410,14 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             overwrite=args.overwrite,
         )
     if cmd == "login":
-        return controller.do_login(args.name, no_window=args.no_window, code=args.code, overwrite=args.overwrite)
+        return controller.do_login(
+            args.name,
+            platform=args.platform,
+            no_window=args.no_window,
+            code=args.code,
+            overwrite=args.overwrite,
+            yes=args.yes,
+        )
     if cmd == "link":
         return controller.do_link(
             acc, no_window=args.no_window, code=args.code, rom_region=args.rom_region, force=args.force
@@ -1375,7 +1425,7 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
     if cmd == "unlink":
         return controller.do_unlink(acc, rom_region=args.rom_region, yes=args.yes, force=args.force)
     if cmd == "import-ecd":
-        return controller.do_import_ecd(args.name, args.file, overwrite=args.overwrite)
+        return controller.do_import_ecd(args.name, args.file, platform=args.platform, overwrite=args.overwrite)
     if cmd == "add":
         return controller.do_add(
             args.name,
@@ -1383,6 +1433,7 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             args.key,
             region=args.region,
             lang=args.lang,
+            platform=args.platform,
             player_name=args.player_name,
             overwrite=args.overwrite,
         )
@@ -1513,6 +1564,9 @@ def _make_prompt_session(controller: FrownController):
                 "safe",
                 "fast",
                 "turbo",
+                "--platform",
+                "android",
+                "ios",
                 "--farm",
                 "--parts",
                 "--mode",

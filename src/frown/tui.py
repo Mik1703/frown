@@ -59,6 +59,7 @@ from frown.headless.protocol import (
     LoginApiClient,
     ROM_REGION_WW,
     get_configured_api_version,
+    platform_label,
     save_api_version,
 )
 from frown.headless.runner import HeadlessRunner
@@ -335,6 +336,7 @@ class FrownTUI:
         cached = self.status_cache.get(creds.name)
         ign = (cached.get("playerName") if cached else None) or creds.player_name or creds.name
         bnid = self._bnid_short(creds)
+        os_lbl = platform_label(creds.platform)
         if cached:
             zlv = cached.get("zlv", 0)
             cc = int(cached.get("cc") or 0)
@@ -342,12 +344,12 @@ class FrownTUI:
             pend = int(cached.get("storyPendingStages") or 0)
             done = max(0, tot - pend)
             return (
-                f"Active: [bold white]{ign}[/bold white] ({creds.name}) · "
+                f"Active: [bold white]{ign}[/bold white] ({creds.name} · {os_lbl}) · "
                 f"ZLv [yellow]{zlv}[/yellow] · [magenta]{cc:,} CC[/magenta] · "
                 f"Story {done:,}/{tot:,} · BNID: {bnid}"
             )
         pid = creds.player_id or "-"
-        return f"Active: [bold white]{ign}[/bold white] ({creds.name}, ID {pid}) · BNID: {bnid}"
+        return f"Active: [bold white]{ign}[/bold white] ({creds.name} · {os_lbl}, ID {pid}) · BNID: {bnid}"
 
     # ------------------------------------------------------------------ interactive helpers
 
@@ -434,24 +436,49 @@ class FrownTUI:
             return default if default else None
         return val
 
-    def _confirm(self, title: str, message: str, *, warning: str = "", danger: bool = False) -> bool:
+    def _confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        warning: str = "",
+        danger: bool = False,
+        confirm_label: str = "Confirm",
+        confirm_hint: str = "Proceed",
+        subtitle: str = "Please confirm this action.",
+        badge_text: str = "CONFIRM",
+    ) -> bool:
         extra_lines: list[RenderableType] = [Text.from_markup(f"[white]{message}[/white]")]
         if warning:
             extra_lines.append(Text(""))
             extra_lines.append(Text.from_markup(f"[bold yellow]! {warning}[/bold yellow]"))
         items = [
             MenuItem("Cancel", "Go back safely", value=False),
-            MenuItem("Confirm", "Proceed", value=True),
+            MenuItem(confirm_label, confirm_hint, value=True),
         ]
         ev, val = self._menu(
             title=title,
-            subtitle="Please confirm this action.",
-            badge=("CONFIRM", "error" if danger else "warning"),
+            subtitle=subtitle,
+            badge=(badge_text, "error" if danger else "warning"),
             items=items,
             extra=Group(*extra_lines),
             border_style="red" if danger else "yellow",
         )
         return ev == "select" and val is True
+
+    def _pick_platform(self, title: str, subtitle: str) -> str | None:
+        ev, val = self._menu(
+            title=title,
+            subtitle=subtitle,
+            badge=("OS PROFILE", "primary"),
+            items=[
+                MenuItem("Android", "Global Android (Google Play / Android phone or emulator)", value="android"),
+                MenuItem("iOS (Beta)", "Global iOS (iPhone / iPad — preserves Chrono Crystals on iOS)", value="ios"),
+            ],
+        )
+        if ev == "back":
+            return None
+        return str(val)
 
     def _show_message_screen(
         self,
@@ -540,7 +567,7 @@ class FrownTUI:
         )
         self._show_message_screen(
             title=f"LIVE STATUS · {creds.name}",
-            subtitle=f"Region: {creds.region} · Language: {creds.lang}",
+            subtitle=f"OS: {platform_label(creds.platform)} · Region: {creds.region} · Language: {creds.lang}",
             badge=("ONLINE", "success"),
             extra=grid,
             border_style="bright_blue",
@@ -770,7 +797,7 @@ class FrownTUI:
                 items.append(
                     MenuItem(
                         f"{mark}{a.name}  ({ign})",
-                        f"ID {a.player_id or '-'} · BNID: {bnid}",
+                        f"ID {a.player_id or '-'} · {platform_label(a.platform)} · BNID: {bnid}",
                         value=("acc", a.name),
                     )
                 )
@@ -807,7 +834,12 @@ class FrownTUI:
             is_active = creds.name == self.active_name
             is_linked = creds.bnid_linked is True
             cached = self.status_cache.get(creds.name)
-            sub_parts = [f"IGN: {creds.player_name or '-'}", f"ID: {creds.player_id or '-'}", f"Region: {creds.region}"]
+            sub_parts = [
+                f"IGN: {creds.player_name or '-'}",
+                f"ID: {creds.player_id or '-'}",
+                f"OS: {platform_label(creds.platform)}",
+                f"Region: {creds.region}",
+            ]
             if cached:
                 sub_parts.append(f"ZLv {cached.get('zlv', 0)}")
                 sub_parts.append(f"{int(cached.get('cc') or 0):,} CC")
@@ -979,7 +1011,7 @@ class FrownTUI:
 
     def _flow_create_account(self) -> None:
         alias = self._prompt_text(
-            "CREATE NEW ACCOUNT (1/2)",
+            "CREATE NEW ACCOUNT (1/3)",
             "Choose a short local nickname for this account (e.g. main1, fresh1).",
             "Account Alias",
         )
@@ -995,7 +1027,7 @@ class FrownTUI:
             return
 
         ign = self._prompt_text(
-            "CREATE NEW ACCOUNT (2/2)",
+            "CREATE NEW ACCOUNT (2/3)",
             "Choose your in-game display name (max 10 characters).",
             "In-Game Name",
             default="Frown",
@@ -1004,9 +1036,16 @@ class FrownTUI:
             return
         ign = ign[:10]
 
-        ident = generate_fresh_identity(alias, lang="en")
+        plat = self._pick_platform(
+            "CREATE NEW ACCOUNT (3/3)",
+            "Pick the device OS you plan to transfer this account to later (keeps Chrono Crystals).",
+        )
+        if not plat:
+            return
+
+        ident = generate_fresh_identity(alias, lang="en", platform=plat)
         self._clear_and_header(
-            f"CREATE ACCOUNT · {alias}",
+            f"CREATE ACCOUNT · {alias} ({platform_label(plat)})",
             "Opening Bandai's official Capy CAPTCHA popup — solve the puzzle and tap OK.",
             badge=("CAPY POPUP", "primary"),
         )
@@ -1022,7 +1061,7 @@ class FrownTUI:
             return
 
         self._clear_and_header(
-            f"CREATING ACCOUNT · {alias}",
+            f"CREATING ACCOUNT · {alias} ({platform_label(plat)})",
             "Registering account and completing tutorial automatically (0 CC spent)...",
             badge=("WORKING", "primary"),
         )
@@ -1033,6 +1072,7 @@ class FrownTUI:
                     ident["guid"],
                     ident["key"],
                     raw_capy,
+                    platform=plat,
                     platform_user_id=ident["platform_user_id"],
                     lang="EN",
                     accounts_dir=self.accounts_dir,
@@ -1074,7 +1114,7 @@ class FrownTUI:
 
     def _flow_login_bnid(self) -> None:
         alias = self._prompt_text(
-            "LOGIN WITH BANDAI ID",
+            "LOGIN WITH BANDAI ID (1/2)",
             "Choose a local nickname to save this account under (e.g. main1).",
             "Account Alias",
         )
@@ -1089,9 +1129,36 @@ class FrownTUI:
             self.toast = (str(exc), "error")
             return
 
+        plat = self._pick_platform(
+            "LOGIN WITH BANDAI ID (2/2)",
+            "Select the OS this account is currently on (must match so Chrono Crystals aren't reset).",
+        )
+        if not plat:
+            return
+
+        plat_name = platform_label(plat)
+        warn_txt = (
+            f"Selected OS: {plat_name}. If this does not match your phone's OS, Chrono Crystals will reset to 0."
+        )
+        if plat == "ios":
+            warn_txt += " Global iOS is in beta — test on a throwaway account first."
+
+        if not self._confirm(
+            f"TRANSFER EXISTING ACCOUNT · {alias}",
+            "Logging in via Bandai Namco ID transfers your save to this PC — your phone will be logged out (CR901006) "
+            "and Bandai's 24-hour transfer cooldown will start before you can transfer back.",
+            warning=warn_txt,
+            confirm_label="Continue",
+            confirm_hint="Open official Bandai Namco ID login popup",
+            subtitle=f"Account: {alias} · OS: {plat_name}",
+            badge_text="HEADS UP",
+        ):
+            self.toast = ("Bandai Namco ID login cancelled.", "warning")
+            return
+
         self._clear_and_header(
-            f"BANDAI NAMCO ID LOGIN · {alias}",
-            "Sign in inside the popup — transfers save data (Bandai's 24h transfer cooldown applies).",
+            f"BANDAI NAMCO ID LOGIN · {alias} ({plat_name})",
+            "Sign in inside the popup — it closes automatically after redirect.",
             badge=("BNID POPUP", "primary"),
         )
         try:
@@ -1099,11 +1166,11 @@ class FrownTUI:
                 raise BrowserAuthError("Edge/Chrome not found — run `frown login <alias> --no-window` for manual mode.")
             code = capture_bnid_code(build_bnid_login_url())
             with self.console.status("[cyan]Transferring account from Bandai Namco ID...[/cyan]", spinner="dots"):
-                creds = import_bnid_account(alias, code, accounts_dir=self.accounts_dir)
+                creds = import_bnid_account(alias, code, platform=plat, accounts_dir=self.accounts_dir)
             self._set_active(creds.name)
             self._refresh_status(creds, show_card=False)
             ign = f" ({creds.player_name})" if creds.player_name else ""
-            self.toast = (f"Logged in & saved '{creds.name}'{ign}.", "success")
+            self.toast = (f"Logged in & saved '{creds.name}'{ign} ({plat_name}).", "success")
         except BrowserAuthCancelled:
             self.toast = ("Bandai Namco ID login cancelled.", "warning")
         except Exception as exc:

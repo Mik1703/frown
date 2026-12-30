@@ -1409,3 +1409,101 @@ def test_bnid_two_step_transfer_wire_format_cooldown_and_errors(tmp_path: Path):
     assert nf_ei.value.status == 1003
     assert "No Global DB Legends account found" in _format_error(nf_ei.value)
     assert "24-hour transfer cooldown" in _format_error(CodebookError("err", status=1006))
+
+
+def test_global_ios_platform_wire_format_and_existing_account_warning(tmp_path: Path):
+    from frown.cli import FrownController, build_parser
+    from frown.headless.auth import import_bnid_account
+    from frown.headless.protocol import (
+        CMD_CREATE_USER,
+        CMD_LOGIN_REQUEST_LOGIN_ID,
+        CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+        CMD_LOGIN_USER,
+        LoginApiClient,
+        PLATFORM_ANDROID,
+        PLATFORM_IOS,
+        ROM_TYPE_WW,
+        normalize_platform,
+        platform_label,
+        resolve_platform_id,
+    )
+
+    # 1. Platform normalization and Bandai platformId byte mapping (live-verified via GetShopItemListProto)
+    assert normalize_platform(None) == "android"
+    assert normalize_platform("Android") == "android"
+    assert normalize_platform("iOS") == "ios"
+    assert resolve_platform_id("android") == PLATFORM_ANDROID == 1
+    assert resolve_platform_id("ios") == PLATFORM_IOS == 2
+    assert platform_label("android") == "Android"
+    assert platform_label("ios") == "iOS"
+    with pytest.raises(ValueError):
+        normalize_platform("windows_phone")
+
+    # 2. Legacy accounts JSON without "platform" defaults cleanly to "android"
+    legacy_path = tmp_path / "legacy1.json"
+    legacy_path.write_text(
+        json.dumps({"name": "legacy1", "guid": "11111111-1111-1111-1111-111111111111", "key": "22222222-2222-2222-2222-222222222222"}),
+        encoding="utf-8",
+    )
+    leg = load_account("legacy1", accounts_dir=tmp_path)
+    assert leg.platform == "android"
+
+    # 3. iOS credentials generate uppercase UUID device ID and send platform_id=2 on CreateUser & LoginUser
+    ios_creds = AccountCredentials(
+        name="ios1",
+        guid="11111111-1111-1111-1111-111111111111",
+        key="22222222-2222-2222-2222-222222222222",
+        platform="ios",
+    )
+    assert ios_creds.platform == "ios"
+    assert len(ios_creds.platform_user_id) == 36 and "-" in ios_creds.platform_user_id
+    save_account(ios_creds, accounts_dir=tmp_path)
+    assert load_account("ios1", accounts_dir=tmp_path).platform == "ios"
+
+    wire_seen: list[tuple[int, bytes]] = []
+
+    def game_handler(cid: int, pl: bytes):
+        wire_seen.append((cid, pl))
+        return 0, _make_common()
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(game_handler))
+    api.create_user(platform_id=PLATFORM_IOS, platform_user_id=ios_creds.platform_user_id)
+    api.login_user(platform_id=PLATFORM_IOS, platform_user_id=ios_creds.platform_user_id)
+    assert wire_seen[0][0] == CMD_CREATE_USER and wire_seen[0][1][0] == ROM_TYPE_WW and wire_seen[0][1][1] == PLATFORM_IOS
+    assert wire_seen[1][0] == CMD_LOGIN_USER and wire_seen[1][1][0] == ROM_TYPE_WW and wire_seen[1][1][1] == PLATFORM_IOS
+
+    # 4. import_bnid_account persists platform="ios" cleanly
+    def ios_login_handler(cid: int, pl: bytes):
+        if cid == CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS:
+            return 0, bytes([2]) + encode_str("555666777") + encode_str("IosPlayer") + struct.pack("<h", 0)
+        if cid == CMD_LOGIN_REQUEST_LOGIN_ID:
+            return 0, struct.pack("<Q", 444555666) + encode_str("US") + encode_str("EN")
+        raise AssertionError(f"Unexpected {cid:#x}")
+
+    imp = import_bnid_account(
+        "ios_imp",
+        "CODE_IOS",
+        platform="ios",
+        accounts_dir=tmp_path,
+        login_client=LoginApiClient(transport=FakeTransport(ios_login_handler)),
+    )
+    assert imp.platform == "ios" and imp.player_name == "IosPlayer"
+    assert load_account("ios_imp", accounts_dir=tmp_path).platform == "ios"
+
+    # 5. CLI parser accepts --platform ios and login --yes; cancelling transfer warning aborts cleanly
+    ap = build_parser()
+    a_new = ap.parse_args(["new", "ios_fresh", "--platform", "ios"])
+    assert a_new.platform == "ios"
+    a_lg = ap.parse_args(["login", "ios_main", "--platform", "ios", "--yes"])
+    assert a_lg.platform == "ios" and a_lg.yes is True
+
+    import frown.cli as cli_mod
+    ctrl = FrownController(accounts_dir=tmp_path)
+    orig_confirm = cli_mod._confirm
+    try:
+        cli_mod._confirm = lambda prompt, **kw: False
+        rc = ctrl.do_login("cancel_me", platform="ios")
+        assert rc == 0
+        assert not (tmp_path / "cancel_me.json").exists()
+    finally:
+        cli_mod._confirm = orig_confirm

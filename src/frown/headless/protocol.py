@@ -112,11 +112,44 @@ CMD_UNREGISTER_BN_ID = 0xB007
 CMD_HAS_BN_ID = 0xB011
 
 # Worldwide ROM constants
-# Live-verified from IL2CPP ClientRequest:
+# Live-verified from IL2CPP ClientRequest + GetShopItemListProto (0x151A):
 #   kRomType = 2 (CreateUser / LoginUser)
 #   kLoginAPISnsIdLoginRomRegion = 0 (RegisterBnId / UnregisterBnId / HasBnId / RequestUserInfoWithSnsId)
+#   GetPlatformCode: 1 = Android, 2 = iOS, 3 = Android HPE (0 and 4 rejected with status=22002)
 ROM_TYPE_WW = 2
 ROM_REGION_WW = 0
+
+PLATFORM_ANDROID = 1
+PLATFORM_IOS = 2
+PLATFORM_ANDROID_HPE = 3
+VALID_PLATFORMS = ("android", "ios")
+PLATFORM_IDS: dict[str, int] = {
+    "android": PLATFORM_ANDROID,
+    "ios": PLATFORM_IOS,
+}
+
+
+def normalize_platform(platform: str | None) -> str:
+    """Normalize a user-supplied platform string to `'android'` or `'ios'`."""
+    val = (platform or "android").strip().lower()
+    if val in ("android", "and", "google", "1"):
+        return "android"
+    if val in ("ios", "iphone", "ipad", "apple", "2"):
+        return "ios"
+    raise ValueError(f"Unsupported platform {platform!r}: choose 'android' or 'ios'")
+
+
+def resolve_platform_id(platform: str | int | None) -> int:
+    """Convert `'android'`/`'ios'` (or raw numeric id) into Bandai's `platformId` byte."""
+    if isinstance(platform, int):
+        if platform in (PLATFORM_ANDROID, PLATFORM_IOS, PLATFORM_ANDROID_HPE):
+            return platform
+        raise ValueError(f"Unsupported numeric platform_id: {platform}")
+    return PLATFORM_IDS[normalize_platform(platform)]
+
+
+def platform_label(platform: str | None) -> str:
+    return "iOS" if normalize_platform(platform) == "ios" else "Android"
 
 # SnsType enum (Scream.Login.Api.SnsType)
 SNS_FACEBOOK = 0
@@ -647,6 +680,7 @@ class HeadlessApiClient:
         *,
         region: str = "EU",
         lang: str = "EN",
+        platform_id: int = PLATFORM_ANDROID,
         platform_user_id: str = "0000000000000000",
         country: str = "US",
         currency: str = "USD",
@@ -685,6 +719,7 @@ class HeadlessApiClient:
         try:
             api.hello(ep["token"])
             api.login_user(
+                platform_id=platform_id,
                 platform_user_id=platform_user_id,
                 country=country,
                 currency=currency,
@@ -704,6 +739,7 @@ class HeadlessApiClient:
         *,
         region: str = "EU",
         lang: str = "EN",
+        platform_id: int = PLATFORM_ANDROID,
         platform_user_id: str,
         country: str = "US",
         currency: str = "USD",
@@ -725,6 +761,7 @@ class HeadlessApiClient:
         try:
             api.hello(ep["token"])
             api.create_user(
+                platform_id=platform_id,
                 platform_user_id=platform_user_id,
                 country=country,
                 currency=currency,
