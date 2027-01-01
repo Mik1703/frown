@@ -1840,3 +1840,193 @@ def test_multipage_user_item_and_point_and_post_claim_stamp_order(tmp_path: Path
     out = runner.run_daily(complete_adventures=False, run_delay=0.0)
     assert out["stamps"]["claimed"] == 1
     assert events_log == ["claim", "stamp_check", "stamp_claim"]
+
+
+def test_veteran_get_items_lean_categories_pagination_and_empty_party_fallback(tmp_path):
+    """Verify lean 6-category GetItemsProto, >20-page pagination, and non-empty party fallback."""
+    import gzip
+
+    from frown.headless.protocol import (
+        CMD_GET_ITEMS_PROTO,
+        DEFAULT_ITEM_CATEGORIES,
+        HeadlessApiClient,
+        encode_bytes_list,
+    )
+    from frown.headless.runner import HeadlessRunner
+
+    # 1. DEFAULT_ITEM_CATEGORIES only requests the 6 categories FROWN actually parses (excludes Equipment cat=7, etc.)
+    assert DEFAULT_ITEM_CATEGORIES == (3, 29, 51, 103, 1000, 1001)
+    assert 7 not in DEFAULT_ITEM_CATEGORIES
+
+    def _varint(n: int) -> bytes:
+        n &= 0xFFFFFFFFFFFFFFFF
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _pf_varint(fn: int, v: int) -> bytes:
+        return _varint((fn << 3) | 0) + _varint(v)
+
+    def _pf_bytes(fn: int, b: bytes) -> bytes:
+        return _varint((fn << 3) | 2) + _varint(len(b)) + b
+
+    # Build PartyInfo proto: activePartyId=2 (EMPTY!), Party 0 has [9000, 191, 46] + support 8022, Party 8 has [500]
+    p2_empty = _pf_varint(1, 2) + _pf_bytes(2, b"EmptyPreset")
+    p0_valid = (
+        _pf_varint(1, 0)
+        + _pf_bytes(2, b"Party1")
+        + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1))
+        + _pf_bytes(3, _pf_varint(1, 191) + _pf_varint(2, 2))
+        + _pf_bytes(3, _pf_varint(1, 46) + _pf_varint(2, 3))
+        + _pf_bytes(5, _pf_varint(1, 8022) + _pf_varint(2, 1))
+    )
+    p8_pass = (
+        _pf_varint(1, 8)
+        + _pf_bytes(2, b"PassParty")
+        + _pf_bytes(3, _pf_varint(1, 500) + _pf_varint(2, 1))
+    )
+    parties_msg = _pf_varint(1, 2) + _pf_bytes(2, p2_empty) + _pf_bytes(2, p0_valid) + _pf_bytes(2, p8_pass)
+    pb = _pf_bytes(1, _pf_varint(1, 9000) + _pf_varint(2, 3000)) + _pf_bytes(21, parties_msg)
+    full_gz = gzip.compress(pb)
+
+    # Slice across 25 pages (> old hardcoded cap of 20!) to verify high-page veteran payloads never truncate
+    n_pages = 25
+    step = max(1, len(full_gz) // n_pages)
+    chunks = [full_gz[i * step : (i + 1) * step] for i in range(n_pages - 1)]
+    chunks.append(full_gz[(n_pages - 1) * step :])
+
+    def items_handler(cid: int, pl: bytes):
+        assert cid == CMD_GET_ITEMS_PROTO
+        page = struct.unpack_from("<i", pl, len(pl) - 4)[0]
+        return 0, _make_common() + struct.pack("<iii", page, 4500, n_pages) + encode_bytes_list(chunks[page - 1])
+
+    api = HeadlessApiClient("fake", 34210, transport=FakeTransport(items_handler))
+    st = api.get_items_state()
+    assert st["activePartyId"] == 0  # Promoted from empty Party 2 to non-empty Party 0!
+    assert st["partyMembers"][:3] == [9000, 191, 46]
+    assert st["partySupport"] == 8022
+    assert 9000 in st["ownedChars"]
+
+    # 2. _candidate_parties promotes non-empty party when default_party is empty AND adds alt_party fallbacks
+    creds = AccountCredentials(name="vet", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner = HeadlessRunner(creds, api=api, story_master_path=tmp_path / "none.json", accounts_dir=tmp_path)
+    all_parties = {
+        0: {"partyId": 0, "members": [191, 46, 23, -1, -1, -1], "supports": [8022, -1, -1, -1, -1, -1]},
+        2: {"partyId": 2, "members": [-1, -1, -1, -1, -1, -1], "supports": [-1, -1, -1, -1, -1, -1]},
+        7: {"partyId": 7, "members": [500, 501, 502, -1, -1, -1], "supports": [-1, -1, -1, -1, -1, -1]},
+    }
+    row = {"storyId": 10080101, "battleType": 1, "bel": -1, "sorty1": -1, "sorty1Param1": -1}
+    # Empty active party -> promotes Party 0 immediately
+    cands_empty = runner._candidate_parties(row, (2, [-1] * 6, -1), all_parties, {})
+    assert cands_empty[0][1] == 0
+    assert cands_empty[0][2][:3] == [191, 46, 23]
+    # Active Legends Pass party 7 -> includes Party 0 fallback (preferred over other slots >= 7)
+    cands_pass = runner._candidate_parties(row, (7, [500, 501, 502, -1, -1, -1], -1), all_parties, {})
+    alt_pids = [c[1] for c in cands_pass if c[0].startswith("alt_p")]
+    assert 0 in alt_pids
+
+
+def test_unlink_not_found_1003_syncs_guest_and_tui_receipt_errors(tmp_path, monkeypatch):
+    """Verify command-aware 1003 hints, graceful unlink 1003 sync, and failed-stage receipt formatting."""
+    from frown.cli import FrownController, _format_error, _format_failed_summary
+    from frown.headless.protocol import (
+        CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS,
+        CMD_UNREGISTER_BN_ID,
+        CodebookError,
+    )
+    from frown.tui import FrownTUI
+
+    # 1. Command-aware 1003 hints: UnregisterBnId vs Login
+    unreg_err = CodebookError("UnregisterBnId failed status=1003", cmd_id=CMD_UNREGISTER_BN_ID, status=1003)
+    login_err = CodebookError("RequestUserInfoWithSnsId failed status=1003", cmd_id=CMD_LOGIN_REQUEST_USER_INFO_WITH_SNS, status=1003)
+    assert "No Bandai Namco ID is currently linked" in _format_error(unreg_err)
+    assert "No Global DB Legends account found" in _format_error(login_err)
+    assert "11151" in _format_error(CodebookError("err", status=11151))
+    assert "17001" in _format_error(CodebookError("err", status=17001))
+
+    # 2. Failed-stage summary helper formats story & event failures cleanly
+    s_txt = _format_failed_summary(
+        [
+            {"id": 10080101, "part": 8, "mode": "NORMAL", "stage": "play", "status": 11150},
+            {"id": 10080102, "part": 8, "mode": "NORMAL", "stage": "play", "status": 15024},
+        ]
+    )
+    assert "Part 8 NORMAL (10080101)" in s_txt and "step=play" in s_txt and "status=11150" in s_txt and "+1 more" in s_txt
+
+    # 3. CLI do_unlink syncs bnid_linked=False and returns 0 when Bandai returns status=1003 (NotFound)
+    creds = AccountCredentials(
+        name="linked1",
+        guid="11111111-1111-1111-1111-111111111111",
+        key="22222222-2222-2222-2222-222222222222",
+        bnid_linked=True,
+        auth_source="bnid",
+    )
+    save_account(creds, accounts_dir=tmp_path)
+
+    class _FakeRunner:
+        def __init__(self, *a, **kw):
+            self.api = object()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+    def _raise_1003(api, *, rom_region=0):
+        raise CodebookError("UnregisterBnId failed status=1003", cmd_id=CMD_UNREGISTER_BN_ID, status=1003)
+
+    import frown.cli as cli_mod
+    import frown.tui as tui_mod
+
+    monkeypatch.setattr(cli_mod, "HeadlessRunner", _FakeRunner)
+    monkeypatch.setattr(cli_mod, "unlink_bnid_account", _raise_1003)
+    ctrl = FrownController(accounts_dir=tmp_path)
+    rc = ctrl.do_unlink("linked1", yes=True)
+    assert rc == 0
+    assert load_account("linked1", accounts_dir=tmp_path).bnid_linked is False
+
+    # 4. TUI _flow_unlink_bnid syncs bnid_linked=False on 1003 with warning toast
+    creds.bnid_linked = True
+    save_account(creds, accounts_dir=tmp_path)
+    monkeypatch.setattr(tui_mod, "HeadlessRunner", _FakeRunner)
+    monkeypatch.setattr(tui_mod, "unlink_bnid_account", _raise_1003)
+    tui = FrownTUI(accounts_dir=tmp_path)
+    monkeypatch.setattr(tui, "_confirm", lambda *a, **kw: True)
+    monkeypatch.setattr(tui, "_clear_and_header", lambda *a, **kw: None)
+    tui._flow_unlink_bnid(creds)
+    assert load_account("linked1", accounts_dir=tmp_path).bnid_linked is False
+    assert tui.toast is not None and tui.toast[1] == "warning" and "Guest" in tui.toast[0]
+
+    # 5. TUI _flow_login_bnid preserves _refresh_status error toast instead of overwriting with success
+    monkeypatch.setattr(tui, "_prompt_text", lambda *a, **kw: "existing1")
+    monkeypatch.setattr(tui, "_pick_platform", lambda *a, **kw: "android")
+    monkeypatch.setattr(tui, "_confirm", lambda *a, **kw: True)
+    monkeypatch.setattr(tui_mod, "find_chromium_browser", lambda: "chrome")
+    monkeypatch.setattr(tui_mod, "capture_bnid_code", lambda url: "fake-code")
+
+    def _fake_import(alias, code, **kw):
+        c = AccountCredentials(
+            name=alias,
+            guid="33333333-3333-3333-3333-333333333333",
+            key="44444444-4444-4444-4444-444444444444",
+            bnid_linked=True,
+        )
+        save_account(c, accounts_dir=tmp_path)
+        return c
+
+    def _fail_refresh(c, *, show_card=False):
+        tui.toast = ("Session key invalidated — ... (status=1006)", "error")
+        return None
+
+    monkeypatch.setattr(tui_mod, "import_bnid_account", _fake_import)
+    monkeypatch.setattr(tui, "_refresh_status", _fail_refresh)
+    tui._flow_login_bnid()
+    assert tui.toast is not None and tui.toast[1] == "error" and "1006" in tui.toast[0]

@@ -66,6 +66,7 @@ from frown.headless.browser_auth import (
 )
 from frown.headless.protocol import (
     ApiVersionMismatchError,
+    CMD_UNREGISTER_BN_ID,
     CodebookError,
     LoginApiClient,
     ROM_REGION_WW,
@@ -137,6 +138,11 @@ def _format_error(exc: Exception) -> str:
         return str(exc)
     if isinstance(exc, CodebookError):
         st = exc.status
+        if st == 1003 and exc.cmd_id == CMD_UNREGISTER_BN_ID:
+            return (
+                "No Bandai Namco ID is currently linked to this account "
+                "(already unlinked, guest account, or linked only to Google/Apple/Facebook). (status=1003)"
+            )
         hints = {
             6: "This Bandai Namco ID is already linked to another DB Legends account.",
             7: "OAuth token expired — retry the login/link command.",
@@ -158,10 +164,15 @@ def _format_error(exc: Exception) -> str:
                 "Import it again after Bandai's 24-hour transfer cooldown."
             ),
             7001: "In-game name rejected by Bandai's word filter — try a different IGN.",
+            11151: "Mission progress upload was interrupted or mismatched — retry the stage.",
             15014: "Party rejected for this stage (character/restriction mismatch).",
+            15015: "Duplicate character in party preset.",
+            15016: "Selected fighter is not in that party preset.",
             15024: "Stage is locked — clear prerequisite chapters first.",
             16003: "Party update rejected (invalid or unowned character slot).",
+            16109: "Invalid or unequipped Supporter for the selected party.",
             16110: "Support leader mismatch for the selected party — retry or re-sync account state.",
+            17001: "Party preset slot rejected by Bandai (e.g. expired Legends Pass slot) — switch to Party 1–7.",
             30101: "Out of Energy (stopped safely with 0 CC spent).",
             30102: "Out of Energy (stopped safely with 0 CC spent).",
             30103: "Out of Energy (stopped safely with 0 CC spent).",
@@ -171,6 +182,26 @@ def _format_error(exc: Exception) -> str:
         if st in hints:
             return f"{hints[st]} (status={st})"
     return str(exc)
+
+
+def _format_failed_summary(failed: list[dict[str, Any]]) -> str:
+    """Format the first failed stage entry concisely for CLI/TUI receipts."""
+    if not failed:
+        return ""
+    first = failed[0]
+    sid = first.get("id")
+    part = first.get("part")
+    mode = first.get("mode")
+    step = first.get("stage") or first.get("kind") or "battle"
+    status = first.get("status")
+    if part is not None and mode:
+        loc = f"Part {part} {mode} ({sid})"
+    elif first.get("group") is not None:
+        loc = f"Event {first['group']} ({sid})"
+    else:
+        loc = f"Stage {sid}"
+    extra = f" (+{len(failed) - 1} more)" if len(failed) > 1 else ""
+    return f"{loc} · step={step} · status={status}{extra}"
 
 
 def _confirm(prompt_text: str, *, default_no: bool = True) -> bool:
@@ -639,8 +670,19 @@ class FrownController:
                 console.print("[dim]Cancelled.[/dim]")
                 return 0
         with console.status(f"[cyan]Unlinking Bandai Namco ID from {creds.name}...[/cyan]", spinner="dots"):
-            with HeadlessRunner(creds, accounts_dir=self.accounts_dir) as runner:
-                res = unlink_bnid_account(runner.api, rom_region=rom_region)
+            try:
+                with HeadlessRunner(creds, accounts_dir=self.accounts_dir) as runner:
+                    res = unlink_bnid_account(runner.api, rom_region=rom_region)
+            except CodebookError as exc:
+                if exc.status == 1003 and exc.cmd_id == CMD_UNREGISTER_BN_ID:
+                    creds.bnid_linked = False
+                    save_account(creds, accounts_dir=self.accounts_dir)
+                    console.print(
+                        f"[yellow]No Bandai Namco ID link found on [bold]{creds.name}[/bold] "
+                        "(already unlinked or never linked). Updated local status to Guest.[/yellow]"
+                    )
+                    return 0
+                raise
         if res.get("ok"):
             creds.bnid_linked = False
             save_account(creds, accounts_dir=self.accounts_dir)

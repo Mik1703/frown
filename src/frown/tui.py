@@ -56,6 +56,8 @@ from frown.headless.browser_auth import (
     find_chromium_browser,
 )
 from frown.headless.protocol import (
+    CMD_UNREGISTER_BN_ID,
+    CodebookError,
     LoginApiClient,
     ROM_REGION_WW,
     get_configured_api_version,
@@ -1168,9 +1170,10 @@ class FrownTUI:
             with self.console.status("[cyan]Transferring account from Bandai Namco ID...[/cyan]", spinner="dots"):
                 creds = import_bnid_account(alias, code, platform=plat, accounts_dir=self.accounts_dir)
             self._set_active(creds.name)
-            self._refresh_status(creds, show_card=False)
-            ign = f" ({creds.player_name})" if creds.player_name else ""
-            self.toast = (f"Logged in & saved '{creds.name}'{ign} ({plat_name}).", "success")
+            st = self._refresh_status(creds, show_card=False)
+            if st is not None:
+                ign = f" ({creds.player_name})" if creds.player_name else ""
+                self.toast = (f"Logged in & saved '{creds.name}'{ign} ({plat_name}).", "success")
         except BrowserAuthCancelled:
             self.toast = ("Bandai Namco ID login cancelled.", "warning")
         except Exception as exc:
@@ -1248,6 +1251,18 @@ class FrownTUI:
                 self.toast = (f"Unlinked Bandai Namco ID from '{creds.name}'.", "success")
             else:
                 self.toast = (f"Unlink failed: {res}", "error")
+        except CodebookError as exc:
+            if exc.status == 1003 and exc.cmd_id == CMD_UNREGISTER_BN_ID:
+                creds.bnid_linked = False
+                save_account(creds, accounts_dir=self.accounts_dir)
+                if creds.name in self.status_cache:
+                    self.status_cache[creds.name]["bnidLinked"] = False
+                self.toast = (
+                    f"No Bandai Namco ID link found on '{creds.name}' (already unlinked). Status set to Guest.",
+                    "warning",
+                )
+            else:
+                self.toast = (self._fmt_err(exc), "error")
         except Exception as exc:
             self.toast = (self._fmt_err(exc), "error")
 
@@ -1277,7 +1292,7 @@ class FrownTUI:
         mode: str = "all",
         parts: str | None = None,
     ) -> None:
-        from frown.cli import _fmt_delta, _parse_parts, format_stage_label
+        from frown.cli import _fmt_delta, _format_failed_summary, _parse_parts, format_stage_label
 
         try:
             part_set = _parse_parts(parts)
@@ -1358,6 +1373,8 @@ class FrownTUI:
             "Result",
             f"[bold]{res.get('status', 'ok')}[/bold] · {res.get('cleared', 0)}/{res.get('pending_count', 0)} cleared · {len(res.get('failed') or [])} failed",
         )
+        if res.get("failed"):
+            tbl.add_row("First Failure", f"[yellow]{_format_failed_summary(res['failed'])}[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · auto-claim sweeps={res.get('claim_sweeps', 0)}")
         tbl.add_row("Z Level", _fmt_delta(before.get("zlv"), after.get("zlv")))
         tbl.add_row("Chrono Crystals", _fmt_delta(before.get("cc"), after.get("cc"), "CC"))
@@ -1417,7 +1434,7 @@ class FrownTUI:
         )
 
     def _run_events(self, creds: AccountCredentials, *, zero_en_only: bool = False) -> None:
-        from frown.cli import _fmt_delta
+        from frown.cli import _fmt_delta, _format_failed_summary
 
         mode_txt = "0-EN Events Only" if zero_en_only else "All Unlocked Events"
         self._clear_and_header(
@@ -1483,6 +1500,8 @@ class FrownTUI:
             f"[bold]{res.get('status', 'ok')}[/bold] · {res.get('cleared', 0)} cleared · "
             f"{res.get('skipped_restricted', 0)} restricted/skipped · {len(res.get('failed') or [])} failed",
         )
+        if res.get("failed"):
+            tbl.add_row("First Failure", f"[yellow]{_format_failed_summary(res['failed'])}[/yellow]")
         if res.get("locked_by_story_count"):
             tbl.add_row("Story-Locked", f"[yellow]{res['locked_by_story_count']} stage(s) need more Main Story[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · claim sweeps={res.get('claim_sweeps', 0)}")

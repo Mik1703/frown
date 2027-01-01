@@ -548,6 +548,16 @@ class HeadlessRunner:
         bel = int(row.get("bel", -1))
         s1 = int(row.get("sorty1", -1))
         s1p1 = int(row.get("sorty1Param1", -1))
+        # If the active party is empty (e.g. blank preset slot), promote the first non-empty saved party
+        if not any(c >= 0 for c in full_slots) and all_parties:
+            for pid, pinfo in sorted(all_parties.items(), key=lambda kv: (0 if 0 <= int(kv[0]) <= 6 else 1, int(kv[0]))):
+                pslots = list(pinfo.get("members") or [])
+                if any(c >= 0 for c in pslots):
+                    def_pid = int(pid)
+                    full_slots = pslots
+                    psups = list(pinfo.get("supports") or [])
+                    def_sup = next((int(s) for s in psups if int(s) >= 0), -1)
+                    break
         # Bandai validates support_leader_id against the party's actual equipped support even when
         # supEnable == 0 (mismatch returns status=16110). Always try the party's equipped support
         # first and keep -1 as an explicit fallback.
@@ -658,6 +668,29 @@ class HeadlessRunner:
             cands.append(("excl_1", def_pid, excl_1, eff_sup, True))
             cands.append(("solo_lead", def_pid, [members_3[0], -1, -1, -1, -1, -1], eff_sup, True))
             cands.append(("empty_fixed", def_pid, [-1, -1, -1, -1, -1, -1], -1, True))
+
+        # Fallback across other non-empty saved parties (e.g. if activePartyId is an expired Legends Pass slot >= 7
+        # or contains a restricted unit). Prefer standard Party 1-7 slots first.
+        if all_parties:
+            alt_size = bel if bel in (1, 2) else 3
+            alt_excl = s1p1 if (s1 == 10 and s1p1 >= 0) else None
+            alt_added = 0
+            for pid, pinfo in sorted(all_parties.items(), key=lambda kv: (0 if 0 <= int(kv[0]) <= 6 else 1, int(kv[0]))):
+                apid = int(pid)
+                if apid == def_pid:
+                    continue
+                pslots = [int(c) for c in (pinfo.get("members") or []) if int(c) >= 0 and (alt_excl is None or int(c) != alt_excl)]
+                if not pslots:
+                    continue
+                alt_m = build_party_from_slots(pslots, size=alt_size)
+                psups = list(pinfo.get("supports") or [])
+                alt_sup = next((int(s) for s in psups if int(s) >= 0), -1)
+                cands.append((f"alt_p{apid}", apid, alt_m, alt_sup, True))
+                if alt_sup != -1:
+                    cands.append((f"alt_p{apid}_nosup", apid, alt_m, -1, True))
+                alt_added += 1
+                if alt_added >= 2:
+                    break
 
         # Final dialogue-style fallback (for unflagged story cutscenes)
         cands.append(("dialogue_fallback", 0, [-1, -1, -1, -1, -1, -1], -1, False))

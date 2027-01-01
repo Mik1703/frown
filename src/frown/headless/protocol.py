@@ -162,8 +162,12 @@ SNS_GPGS = 5
 # Free Tutorial Summon (0 CC — the ONLY gasha allowed by default)
 TUTORIAL_FREE_GASHA_ID = 101
 
-# Standard GetItemsProto categories that yield owned chars, Party1, supports, values
-DEFAULT_ITEM_CATEGORIES = (3, 4, 5, 7, 9, 16, 19, 20, 23, 25, 26, 27, 28, 29, 35, 36, 41, 45, 48, 50, 51, 53, 54, 103, 106, 1000, 1001, 1002, 1003, 1004, 1005, 1006)
+# Only request the 6 GetItemsProto categories FROWN actually parses:
+#   3=Z-Power (f1), 29=Awakening Z-Power (f14), 51=Supports (f29),
+#   103=Char Levels (f20), 1000=Values (f15), 1001=Parties (f21).
+# Skipping Equipment (7), Souls, Titles, Avatars, Sleeves, etc. prevents huge
+# veteran-account payloads from hitting pagination caps and speeds up login.
+DEFAULT_ITEM_CATEGORIES = (3, 29, 51, 103, 1000, 1001)
 
 
 class CodebookError(RuntimeError):
@@ -991,7 +995,7 @@ class HeadlessApiClient:
             "common": common,
         }
 
-    def get_user_item_and_point(self, *, max_pages: int = 20) -> dict[str, Any]:
+    def get_user_item_and_point(self, *, max_pages: int = 100) -> dict[str, Any]:
         """Fetch and decode ALL pages of GetUserItemAndPointProto (0x1033)."""
         chunks: list[bytes] = []
         common: dict[str, Any] = {}
@@ -1068,6 +1072,7 @@ class HeadlessApiClient:
             "tutorial_end_flag",
             "tutorial_end_flag1",
         ),
+        max_pages: int = 100,
     ) -> dict[str, Any]:
         """Fetch live owned characters, Party 1 members/support, owned supports, and key-values."""
         owned_chars: list[int] = []
@@ -1082,7 +1087,7 @@ class HeadlessApiClient:
         chunks: list[bytes] = []
         page = 1
         last_page = 1
-        while page <= last_page and page <= 20:
+        while page <= last_page and page <= max_pages:
             payload = (
                 encode_vlong(len(categories))
                 + b"".join(struct.pack("<i", c) for c in categories)
@@ -1195,12 +1200,22 @@ class HeadlessApiClient:
                             if sid >= 0 and sid not in owned_supports:
                                 owned_supports.append(sid)
 
-        party = parties.get(active_party_id) or parties.get(0) or {
-            "partyId": 0,
-            "partyName": "Party1",
-            "members": [9000, -1, -1, -1, -1, -1],
-            "supports": [-1, -1, -1, -1, -1, -1],
-        }
+        party = parties.get(active_party_id) or parties.get(0)
+        if party is None or not any(m >= 0 for m in (party.get("members") or [])):
+            # Active preset is empty or missing — pick the first non-empty saved party (prefer Party 1-7)
+            non_empty = [
+                p for _, p in sorted(parties.items(), key=lambda kv: (0 if 0 <= kv[0] <= 6 else 1, kv[0]))
+                if any(m >= 0 for m in (p.get("members") or []))
+            ]
+            if non_empty:
+                party = non_empty[0]
+        if party is None:
+            party = {
+                "partyId": 0,
+                "partyName": "Party1",
+                "members": [9000, -1, -1, -1, -1, -1],
+                "supports": [-1, -1, -1, -1, -1, -1],
+            }
         active_support = next((s for s in party.get("supports", []) if s >= 0), -1)
         char_zenkai = {
             cid: min(7, azp // 1000)
@@ -1222,7 +1237,7 @@ class HeadlessApiClient:
 
     # ------------------------------------------------------------------ story & battle RPCs
 
-    def get_story_mode_status(self) -> dict[int, dict[str, Any]]:
+    def get_story_mode_status(self, *, max_pages: int = 100) -> dict[int, dict[str, Any]]:
         """Fetch and decode ALL pages of GetStoryModeStatusProto (0x1178).
 
         The server gzip-compresses the full protobuf stream once and slices the
@@ -1232,7 +1247,7 @@ class HeadlessApiClient:
         chunks: list[bytes] = []
         page = 1
         last_page = 1
-        while page <= last_page and page <= 30:
+        while page <= last_page and page <= max_pages:
             st, body = self._rpc(CMD_GET_STORY_MODE_STATUS_PROTO, struct.pack("<i", page))
             if st != 0:
                 raise CodebookError(
@@ -1249,7 +1264,7 @@ class HeadlessApiClient:
         raw = _maybe_gunzip(b"".join(chunks))
         return decode_story_mode_status(raw) if raw else {}
 
-    def get_story_info(self, story_type: int = 2, *, max_pages: int = 20) -> list[dict[str, Any]]:
+    def get_story_info(self, story_type: int = 2, *, max_pages: int = 100) -> list[dict[str, Any]]:
         """Query GetStoryInfoProto (0x117A) for live active stories/events (`story_type=2` = Events)."""
         chunks: list[bytes] = []
         page = 1
@@ -1528,7 +1543,7 @@ class HeadlessApiClient:
             "common": common,
         }
 
-    def get_present_box_ids(self, *, max_pages: int = 20) -> list[int]:
+    def get_present_box_ids(self, *, max_pages: int = 100) -> list[int]:
         chunks: list[bytes] = []
         page = 1
         last_page = 1
