@@ -2302,3 +2302,75 @@ def test_equipment_junk_filter_sell_wire_and_11150_13001_recovery(tmp_path):
     ap = build_parser()
     assert ap.parse_args(["story", "--auto-sell-junk"]).auto_sell_junk is True
     assert ap.parse_args(["events", "--auto-sell-junk"]).auto_sell_junk is True
+
+
+def test_master_sync_macos_ssl_fallback_and_clear_missing_error(tmp_path, monkeypatch):
+    """Verify macOS SSL cert handling (certifi -> system bundle -> CDN-only fallback) and clear error messaging."""
+    import builtins
+    import ssl
+    import urllib.error
+
+    from frown.headless import master_sync
+    from frown.headless.runner import load_story_master
+
+    # 1. When certifi is absent and default SSL store has 0 CAs (macOS python.org), fall back to /etc/ssl/cert.pem
+    real_import = builtins.__import__
+
+    def _no_certifi(name, *a, **kw):
+        if name == "certifi":
+            raise ImportError("no certifi")
+        return real_import(name, *a, **kw)
+
+    seen_cafiles: list[str | None] = []
+
+    class _FakeCtx:
+        def cert_store_stats(self):
+            return {"x509_ca": 0}
+
+    def _fake_create_ctx(*, cafile=None):
+        seen_cafiles.append(cafile)
+        return _FakeCtx()
+
+    monkeypatch.setattr(builtins, "__import__", _no_certifi)
+    monkeypatch.setattr(master_sync.ssl, "create_default_context", _fake_create_ctx)
+    monkeypatch.setattr(master_sync.os.path, "isfile", lambda p: p == "/etc/ssl/cert.pem")
+    master_sync._build_ssl_context()
+    assert seen_cafiles == [None, "/etc/ssl/cert.pem"]
+
+    # 2. _http_get retries Bandai CDN host on SSLCertVerificationError, but never bypasses SSL for other hosts
+    calls: list[object] = []
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def read(self):
+            return b"OK_CDN"
+
+    def _fake_urlopen(req, *, timeout=None, context=None):
+        calls.append(context)
+        if len(calls) == 1:
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED"))
+        return _FakeResp()
+
+    monkeypatch.setattr(master_sync.urllib.request, "urlopen", _fake_urlopen)
+    cdn_url = f"{master_sync.MASTER_CDN_BASE}/abc/m/def"
+    assert master_sync._http_get(cdn_url) == b"OK_CDN"
+    assert len(calls) == 2
+
+    calls.clear()
+    with pytest.raises(urllib.error.URLError):
+        master_sync._http_get("https://example.com/other")
+    assert len(calls) == 1
+
+    # 3. load_story_master reports clear actionable error (never mentions "in-process driver")
+    missing = tmp_path / "story_master_dump.json"
+    with pytest.raises(FileNotFoundError) as ei:
+        load_story_master(missing, sync_error="SSL: CERTIFICATE_VERIFY_FAILED")
+    msg = str(ei.value)
+    assert "SSL: CERTIFICATE_VERIFY_FAILED" in msg
+    assert "sync-masters --force" in msg
+    assert "in-process driver" not in msg

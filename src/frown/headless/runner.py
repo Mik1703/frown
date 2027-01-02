@@ -154,12 +154,17 @@ def _main_story_prereq_label(sid: int) -> str:
     return f"Main Story Part {p} Bk{bk} Ch{ch}{diff}"
 
 
-def load_story_master(path: Path | None = None) -> list[dict[str, Any]]:
+def load_story_master(path: Path | None = None, *, sync_error: str | None = None) -> list[dict[str, Any]]:
     p = path or DEFAULT_STORY_MASTER
     if not p.exists():
+        if sync_error:
+            raise FileNotFoundError(
+                f"Failed to download DBL master data to {p} ({sync_error}). "
+                "Check your internet connection or run `frown sync-masters --force`."
+            )
         raise FileNotFoundError(
-            f"Story master dump not found at {p}. Generate it once via the in-process driver "
-            "or copy data/api/story_master_dump.json."
+            f"DBL master data not found at {p}. "
+            "Check your internet connection and run `frown sync-masters --force`."
         )
     return json.loads(p.read_text(encoding="utf-8"))
 
@@ -380,7 +385,9 @@ class HeadlessRunner:
         No-ops in <1ms when already up to date or when using custom/test master paths.
         Never raises during automatic calls so temporary CDN hiccups cannot block farming.
         """
-        if not force and self._masters_synced:
+        if not force and self._masters_synced and (
+            self.story_master_path != DEFAULT_STORY_MASTER or self.story_master_path.exists()
+        ):
             return {"ok": True, "updated": False, "skipped": "already_checked"}
         if not force and self.story_master_path != DEFAULT_STORY_MASTER:
             self._masters_synced = True
@@ -874,10 +881,13 @@ class HeadlessRunner:
         b_delay = preset["battle_delay"] if battle_delay is None else float(battle_delay)
         s_delay = preset["inter_stage_delay"] if inter_stage_delay is None else float(inter_stage_delay)
 
-        self.sync_master_data()
+        sync_res = self.sync_master_data()
 
         diffs = tuple(d for d, flag in ((0, include_normal), (1, include_hard)) if flag)
-        rows = load_story_master(self.story_master_path)
+        rows = load_story_master(
+            self.story_master_path,
+            sync_error=sync_res.get("error") if isinstance(sync_res, dict) and not sync_res.get("ok") else None,
+        )
         upload_tpl = self.upload_template_path.read_bytes()
         all_stages = build_story_dag(rows, difficulties=diffs)
         story_status = self.api.get_story_mode_status()
@@ -1266,8 +1276,11 @@ class HeadlessRunner:
         group_ids: set[int] | None = None,
     ) -> dict[str, Any]:
         """Query live open Events via GetStoryInfoProto(storyType=2), join story_event_group + story_master, and check Story prerequisites."""
-        self.sync_master_data()
-        rows = load_story_master(self.story_master_path)
+        sync_res = self.sync_master_data()
+        rows = load_story_master(
+            self.story_master_path,
+            sync_error=sync_res.get("error") if isinstance(sync_res, dict) and not sync_res.get("ok") else None,
+        )
         by_id: dict[int, list[Any]] = {int(r[0]): r for r in rows}
         by_div10: dict[int, list[int]] = {}
         for r in rows:

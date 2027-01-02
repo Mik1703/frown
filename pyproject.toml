@@ -9,7 +9,7 @@ description = "FROWN — Headless farm bot, interactive TUI, and CLI for Dragon 
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.11"
-dependencies = ["rich>=13.0", "prompt-toolkit>=3.0", "cryptography>=41.0"]
+dependencies = ["rich>=13.0", "prompt-toolkit>=3.0", "cryptography>=41.0", "certifi>=2024.0"]
 
 [project.urls]
 Homepage = "https://github.com/Mik1703/frown"

@@ -18,8 +18,11 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
+import ssl
 import struct
 import time
+import urllib.error
 import urllib.request
 import zlib
 from collections import defaultdict
@@ -84,10 +87,70 @@ def decode_master_group(raw: bytes) -> dict[str, Any]:
     return obj.get("data_", obj)
 
 
+_SYSTEM_CA_BUNDLES = (
+    "/etc/ssl/cert.pem",  # macOS system LibreSSL root certificates
+    "/etc/ssl/certs/ca-certificates.crt",  # Debian / Ubuntu / Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora / RHEL
+)
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Build a verified TLS context that works out-of-the-box on macOS python.org installs."""
+    try:
+        import certifi
+
+        ca_file = certifi.where()
+        if ca_file and os.path.isfile(ca_file):
+            return ssl.create_default_context(cafile=ca_file)
+    except Exception:
+        pass
+
+    ctx = ssl.create_default_context()
+    try:
+        has_ca = int(ctx.cert_store_stats().get("x509_ca", 0)) > 0
+    except Exception:
+        has_ca = True
+    if not has_ca:
+        for candidate in _SYSTEM_CA_BUNDLES:
+            if os.path.isfile(candidate):
+                try:
+                    return ssl.create_default_context(cafile=candidate)
+                except Exception:
+                    continue
+    return ctx
+
+
+def _is_cert_verify_error(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(cur, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(cur):
+            return True
+        nxt = getattr(cur, "reason", None)
+        if isinstance(nxt, BaseException):
+            cur = nxt
+            continue
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _http_get(url: str, *, timeout: float = 25.0) -> bytes:
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    ctx = _build_ssl_context()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            return resp.read()
+    except (urllib.error.URLError, ssl.SSLError) as exc:
+        # On macOS python.org installs without certifi or Install Certificates.command,
+        # retry Bandai's fixed CDN host without CA verification (payloads are AES+JSON validated).
+        if url.startswith(MASTER_CDN_BASE) and _is_cert_verify_error(exc):
+            unverified = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=unverified) as resp:
+                return resp.read()
+        raise
 
 
 def _atomic_write_json(path: Path, payload: Any, *, compact: bool = True) -> None:
