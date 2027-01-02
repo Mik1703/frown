@@ -169,6 +169,8 @@ def _run_cmd(cmd: list[str], *, env: dict[str, str], cwd: Path | None = None) ->
         cwd=str(cwd) if cwd else None,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=90,
     )
 
@@ -310,7 +312,16 @@ def verify_git_clone_upgrade(repo_root: Path, whl_path: Path, cur_ver: str, tmp:
     )
 
     def _g(cwd: Path, *args: str) -> str:
-        r = subprocess.run(["git", *args], cwd=str(cwd), env=git_env, check=True, capture_output=True, text=True)
+        r = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         return r.stdout.strip()
 
     _g(work, "init", "-b", "main")

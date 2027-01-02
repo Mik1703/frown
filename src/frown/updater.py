@@ -302,6 +302,8 @@ def _ensure_dependencies(specs: list[str], *, python_exe: str | None = None) -> 
         [py, "-m", "pip", "install", "--quiet", *missing],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=120,
     )
     if res.returncode != 0:
@@ -321,6 +323,8 @@ def run_self_check(expected_version: str, *, python_exe: str | None = None, cwd:
             [py, "-m", "frown.cli", "--self-check"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             env=env,
             cwd=str(cwd) if cwd else None,
@@ -447,6 +451,8 @@ def _run_git(repo_root: Path, *args: str, timeout: float = 20.0) -> subprocess.C
         cwd=str(repo_root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
     )
 
@@ -529,6 +535,8 @@ def _update_git_clone(
             [py, "-m", "pip", "install", "--quiet", "-e", str(repo_root)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
         pip_ok = pr.returncode == 0
@@ -548,6 +556,8 @@ def _update_git_clone(
             [py, "-m", "pip", "install", "--quiet", "-e", str(repo_root)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
     return UpdateResult(
