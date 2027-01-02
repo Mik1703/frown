@@ -1,0 +1,140 @@
+name: Release & Upgrade Gate
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Wheel & Checksum
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      wheel_name: ${{ steps.meta.outputs.wheel_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate version and build wheel
+        id: meta
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+          python - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          init_ver = re.search(r'__version__\s*=\s*"([^"]+)"', Path("src/frown/__init__.py").read_text("utf-8")).group(1)
+          pyproj_ver = re.search(r'^version\s*=\s*"([^"]+)"', Path("pyproject.toml").read_text("utf-8"), re.M).group(1)
+          assert init_ver == pyproj_ver, f"Version mismatch: __init__.py={init_ver} vs pyproject.toml={pyproj_ver}"
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          if ref_type == "tag":
+              assert ref_name == f"v{init_ver}", f"Tag {ref_name!r} does not match version {init_ver!r}"
+              tag = ref_name
+          else:
+              tag = f"v{init_ver}"
+
+          wheels = sorted(Path("dist").glob("frown-*-py3-none-any.whl"))
+          assert len(wheels) == 1, f"Expected 1 wheel in dist/, found {wheels}"
+          whl = wheels[0]
+          sha = hashlib.sha256(whl.read_bytes()).hexdigest().lower()
+          Path(f"dist/{whl.name}.sha256").write_text(f"{sha}  {whl.name}\n", encoding="utf-8")
+          Path("dist/release.json").write_text(
+              json.dumps(
+                  {
+                      "version": init_ver,
+                      "tag": tag,
+                      "wheel": whl.name,
+                      "sha256": sha,
+                  },
+                  indent=2,
+              )
+              + "\n",
+              encoding="utf-8",
+          )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={init_ver}\n")
+              fh.write(f"tag={tag}\n")
+              fh.write(f"wheel_name={whl.name}\n")
+          print(f"Built {whl.name} (sha256={sha})")
+          PY
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: frown-release-dist
+          path: dist/
+
+  verify:
+    name: Verify (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download built wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: frown-release-dist
+          path: dist/
+
+      - name: Install test dependencies & run unit tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+          python -m pytest -v
+
+      - name: Run full upgrade, rollback & jump verification
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python scripts/verify_release_upgrade.py --wheel "dist/${{ needs.build.outputs.wheel_name }}" --version "${{ needs.build.outputs.version }}" --repo "${{ github.repository }}"
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, verify]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: frown-release-dist
+          path: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build.outputs.tag }}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "${{ github.repository }}" \
+              --title "FROWN $TAG" \
+              --generate-notes
+          fi

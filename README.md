@@ -61,6 +61,7 @@ frown -a fresh1 claim                            # Claim all unlocked missions &
 frown -a fresh1 daily                            # Daily login, Stamp Rally, finished Adventures & claims
 
 # Maintenance
+frown update                                     # Check GitHub Releases & self-update (automatic on startup; --no-update to skip)
 frown -a fresh1 sync-masters                     # Manually refresh game data from CDN (normally automatic)
 frown -a fresh1 check-version --save             # Check/update API version after a game patch
 ```
@@ -84,7 +85,7 @@ Each account is stored in its own `accounts/<alias>.json` file with a lock file 
 - **Story:** clears all Normal and Hard parts with per-stage challenge stars, either resuming uncleared stages or replaying from the start, at `safe`, `fast`, or `turbo` speed.
 - **Events:** discovers open solo Event stages across Recommended, Original Series, Upgrade, and Special tabs, automatically stages owned characters into a spare party slot when a stage requires specific tags/units, and skips Story-locked or restricted stages without stopping.
 - **Rewards & daily upkeep:** sweeps unlocked Story, Z, Daily, and active permanent/temporary Event mission banners plus the Present Box automatically during farming or on demand (`claim`). `daily` handles daily check-in, Stamp Rally rewards, completed Adventures, claims, and optional skip-ticket runs.
-- **Automatic game data & version updates:** downloads updated stage, event, character, and mission catalogs from the game's CDN automatically when new content releases, and recovers from version-bump responses (`501`, `32752`, `32753`) without manual edits.
+- **Automatic self-updates & game data sync:** checks GitHub Releases on startup (SHA-256 verified, with automatic rollback on startup errors; toggleable in Settings or via `--no-update`), downloads updated stage/event/character catalogs from the game's CDN automatically, and recovers from version-bump responses (`501`, `32752`, `32753`).
 - **0 CC spend guard:** Chrono Crystal summons, shop purchases, and stamina refills are disabled by default (only the free tutorial summon runs on brand-new accounts).
 
 ## Android, iOS & Transfer Notes

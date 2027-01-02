@@ -354,6 +354,7 @@ def render_help(*, out: Console = console) -> None:
         ("claim [--permanent-only]", "Sweep all active unlocked missions (Story, Z, Events, Daily) + Present Box"),
         ("daily [--skip-stage ID] [--max-runs N] [--receipt FILE]", "Daily login, Stamps, Adventures, Claims, optional skip-farm"),
         ("checkin", "Run CheckNewDay (daily login reset & login day count)"),
+        ("update [--check]", "Check GitHub Releases and update FROWN automatically"),
         ("check-version [--save] / set-version <N>", "Check or update API_VERSION after a game update"),
         ("tutorial [--player-name IGN]", "Complete or resume the fresh-account tutorial (0 CC)"),
         ("import-ecd <name> <file>", "Import a local ecd1bb8b... save file"),
@@ -1235,6 +1236,53 @@ class FrownController:
             console.print(f"[dim]Receipt written -> {receipt_path}[/dim]")
         return 0
 
+    def do_update(self, *, check_only: bool = False, as_json: bool = False) -> int:
+        from frown.updater import check_and_apply_update
+
+        if not as_json:
+            with console.status(
+                f"[cyan]Checking GitHub Releases (current: v{__version__})...[/cyan]",
+                spinner="dots",
+            ):
+                res = check_and_apply_update(
+                    force_check=True,
+                    check_only=check_only,
+                    accounts_dir=self.accounts_dir,
+                )
+        else:
+            res = check_and_apply_update(
+                force_check=True,
+                check_only=check_only,
+                accounts_dir=self.accounts_dir,
+            )
+
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "status": res.status,
+                        "currentVersion": res.current_version,
+                        "targetVersion": res.target_version,
+                        "mode": res.mode,
+                        "message": res.message,
+                    },
+                    indent=2,
+                )
+            )
+            return 0 if res.status in ("up_to_date", "updated", "notice", "skipped") else 1
+
+        if res.status == "updated":
+            console.print(f"[bold green]✓ {res.message}[/bold green]")
+            return 0
+        if res.status == "up_to_date":
+            console.print(f"[green]{res.message}[/green]")
+            return 0
+        if res.status in ("notice", "rolled_back"):
+            console.print(f"[yellow]{res.message}[/yellow]")
+            return 0
+        console.print(f"[red]Update check failed:[/red] {res.message}")
+        return 1
+
     def do_check_version(
         self,
         account: str | None = None,
@@ -1328,6 +1376,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--accounts-dir", help="Custom accounts directory (defaults to ./accounts)")
     ap.add_argument("--shell", action="store_true", help="Use classic text prompt instead of arrow-key TUI")
     ap.add_argument("--json", action="store_true", help="Output raw JSON where supported")
+    ap.add_argument("-V", "--version", action="store_true", help="Print FROWN version and exit")
+    ap.add_argument("--no-update", action="store_true", help="Skip automatic startup update check")
+    ap.add_argument("--self-check", action="store_true", help=argparse.SUPPRESS)
 
     sub = ap.add_subparsers(dest="cmd")
 
@@ -1415,6 +1466,9 @@ def build_parser() -> argparse.ArgumentParser:
     dl_cmd.add_argument("--en-floor", type=int, default=0, help="Stop skip-farm if EN+tank would drop below this")
     dl_cmd.add_argument("--ticket-floor", type=int, default=50, help="Stop skip-farm if skip tickets would drop below this")
     dl_cmd.add_argument("--receipt", help="Optional path to write JSON daily receipt")
+
+    up_cmd = sub.add_parser("update", help="Check GitHub Releases and update FROWN automatically")
+    up_cmd.add_argument("--check", action="store_true", help="Only check for updates without installing")
 
     cv = sub.add_parser("check-version", help="Verify or auto-detect Bandai API_VERSION after a game update")
     cv.add_argument("-a", "--account", dest="cmd_account", help="Account alias")
@@ -1569,6 +1623,8 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             receipt_path=args.receipt,
             as_json=as_json,
         )
+    if cmd == "update":
+        return controller.do_update(check_only=bool(args.check), as_json=as_json)
     if cmd == "check-version":
         return controller.do_check_version(acc, save=args.save, max_ahead=args.max_ahead, as_json=as_json)
     if cmd == "set-version":
@@ -1671,6 +1727,7 @@ def _make_prompt_session(controller: FrownController):
                 "claim",
                 "daily",
                 "checkin",
+                "update",
                 "check-version",
                 "set-version",
                 "tutorial",
@@ -1777,7 +1834,36 @@ def main(argv: list[str] | None = None) -> int:
 
     # Check if user invoked with no subcommand (e.g. `frown` or `frown -a mik`) -> interactive shell
     args = parser.parse_args(raw_argv)
+
+    if getattr(args, "self_check", False):
+        from frown.updater import perform_self_check
+
+        return perform_self_check()
+    if getattr(args, "version", False):
+        print(f"frown {__version__}")
+        return 0
+
     accounts_dir = Path(args.accounts_dir) if args.accounts_dir else None
+
+    # Automatic startup update check (fast, cached, fail-open; skipped in --json / --no-update / `update`)
+    if not getattr(args, "no_update", False) and not getattr(args, "json", False) and args.cmd != "update":
+        try:
+            from frown.prefs import load_prefs
+            from frown.updater import check_and_apply_update, relaunch_self
+
+            if load_prefs(accounts_dir=accounts_dir).auto_update:
+                upd = check_and_apply_update(
+                    accounts_dir=accounts_dir,
+                    on_status=lambda msg: console.print(f"[cyan]{msg}[/cyan]"),
+                )
+                if upd.status == "updated":
+                    console.print(f"[green]✓ {upd.message} Restarting...[/green]")
+                    return relaunch_self(raw_argv)
+                if upd.status in ("notice", "rolled_back") and upd.message:
+                    console.print(f"[yellow]{upd.message}[/yellow]")
+        except Exception:
+            pass
+
     controller = FrownController(accounts_dir=accounts_dir, active_account=args.account)
 
     if not args.cmd:

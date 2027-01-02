@@ -313,6 +313,7 @@ class FrownTUI:
         self.explicit_account = initial_account
         self.status_cache: dict[str, dict[str, Any]] = {}
         self.toast: tuple[str, str] | None = None
+        self._restart_requested: bool = False
 
         # Sync active account against saved accounts
         self._sync_active_account()
@@ -616,6 +617,8 @@ class FrownTUI:
 
     def run(self) -> int:
         while True:
+            if self._restart_requested:
+                return 0
             self._sync_active_account()
             accs = list_accounts(accounts_dir=self.accounts_dir)
             if not accs:
@@ -682,7 +685,7 @@ class FrownTUI:
             self._screen_settings()
         elif val == "help":
             self._screen_help()
-        return True
+        return not self._restart_requested
 
     def _screen_farm_menu(self) -> None:
         while True:
@@ -966,11 +969,21 @@ class FrownTUI:
                     value="auto_sell_eq",
                 ),
                 MenuItem(
+                    f"Auto-Update            [ {'ON' if self.prefs.auto_update else 'OFF'} ]",
+                    "Automatically install new GitHub releases on startup",
+                    value="auto_update",
+                ),
+                MenuItem(
                     f"Skip-Farm Defaults     [ {self.prefs.skip_stage} · {self.prefs.skip_runs}x ]",
                     f"Ticket floor: {self.prefs.ticket_floor} · EN floor: {self.prefs.en_floor}",
                     value="skip_cfg",
                 ),
                 MenuItem("", divider=True),
+                MenuItem(
+                    f"Check for Updates      [ v{__version__} ]",
+                    "Check GitHub Releases and update FROWN now",
+                    value="check_upd",
+                ),
                 MenuItem(
                     f"Check Game Version     [ API {api_ver} ]",
                     "Verify or auto-detect new API_VERSION after update",
@@ -1003,6 +1016,13 @@ class FrownTUI:
                 self._save_prefs()
                 mode_lbl = "ON (auto-sells green slot-1 junk on full box)" if self.prefs.auto_sell_junk_equip else "OFF (asks before selling)"
                 self.toast = (f"Auto-Sell Junk Equip set to {mode_lbl}.", "success")
+            elif val == "auto_update":
+                self.prefs.auto_update = not self.prefs.auto_update
+                self._save_prefs()
+                self.toast = (f"Auto-Update on startup set to {'ON' if self.prefs.auto_update else 'OFF'}.", "success")
+            elif val == "check_upd":
+                if self._run_check_update():
+                    return
             elif val == "skip_cfg":
                 st_s = self._prompt_text(
                     "SKIP-FARM SETTINGS",
@@ -1700,6 +1720,31 @@ class FrownTUI:
             border_style="green",
         )
 
+    def _run_check_update(self) -> bool:
+        from frown.updater import check_and_apply_update
+
+        self._clear_and_header(
+            "CHECK FOR UPDATES",
+            f"Current version: v{__version__} · checking GitHub Releases...",
+            badge=("CHECKING", "primary"),
+        )
+        try:
+            with self.console.status("[cyan]Checking for updates...[/cyan]", spinner="dots"):
+                res = check_and_apply_update(force_check=True, accounts_dir=self.accounts_dir)
+            if res.status == "updated":
+                self.console.print(f"\n  [bold green]✓ {res.message} Restarting FROWN...[/bold green]")
+                self._restart_requested = True
+                return True
+            if res.status == "up_to_date":
+                self.toast = (res.message, "success")
+            elif res.status in ("notice", "rolled_back"):
+                self.toast = (res.message, "warning")
+            else:
+                self.toast = (res.message or "Update check failed (check internet connection).", "error")
+        except Exception as exc:
+            self.toast = (self._fmt_err(exc), "error")
+        return False
+
     def _run_check_version(self) -> None:
         creds = self._active_creds()
         if not creds:
@@ -1733,4 +1778,9 @@ class FrownTUI:
 
 def run_tui(*, accounts_dir: Path | None = None, initial_account: str | None = None) -> int:
     app = FrownTUI(accounts_dir=accounts_dir, initial_account=initial_account)
-    return app.run()
+    rc = app.run()
+    if app._restart_requested:
+        from frown.updater import relaunch_self
+
+        return relaunch_self()
+    return rc

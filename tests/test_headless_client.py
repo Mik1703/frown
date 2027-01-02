@@ -2374,3 +2374,106 @@ def test_master_sync_macos_ssl_fallback_and_clear_missing_error(tmp_path, monkey
     assert "SSL: CERTIFICATE_VERIFY_FAILED" in msg
     assert "sync-masters --force" in msg
     assert "in-process driver" not in msg
+
+
+def test_self_updater_version_security_locks_prefs_and_cli(tmp_path, monkeypatch):
+    """Verify updater semver comparison, HTTPS enforcement, Zip Slip & SHA-256 guards, lock deferral, prefs, and CLI."""
+    import hashlib
+    import os
+    import zipfile
+
+    from frown import __version__
+    from frown.cli import build_parser
+    from frown.prefs import FrownPrefs, load_prefs, save_prefs
+    from frown.updater import (
+        _validate_download_url,
+        _verify_and_validate_wheel,
+        check_and_apply_update,
+        detect_install_mode,
+        is_newer_version,
+        parse_version,
+        perform_self_check,
+    )
+
+    # 1. Semver parsing & multi-version jump comparison
+    assert parse_version("v0.3.1") == (0, 3, 1)
+    assert is_newer_version("0.3.2", "0.3.1") is True
+    assert is_newer_version("1.0.0", "0.3.1") is True
+    assert is_newer_version("0.3.1", "0.3.1") is False
+    assert is_newer_version("0.3.0", "0.3.1") is False
+
+    # 2. HTTPS-only URL guard (allows http only for localhost when explicitly testing)
+    assert _validate_download_url("https://github.com/Mik1703/frown/releases/latest/download/release.json").startswith("https://")
+    with pytest.raises(ValueError, match="insecure"):
+        _validate_download_url("http://evil.example.com/frown.whl", allow_localhost_http=True)
+    with pytest.raises(ValueError, match="insecure"):
+        _validate_download_url("http://127.0.0.1:8080/release.json", allow_localhost_http=False)
+    assert _validate_download_url("http://127.0.0.1:8080/release.json", allow_localhost_http=True).startswith("http://127.0.0.1")
+
+    # 3. Install mode detection across git, editable ZIP, and wheel installs
+    git_pkg = tmp_path / "git_repo" / "src" / "frown" / "updater.py"
+    git_pkg.parent.mkdir(parents=True)
+    (tmp_path / "git_repo" / ".git").mkdir()
+    assert detect_install_mode(package_file=git_pkg) == ("git", (tmp_path / "git_repo").resolve())
+
+    zip_pkg = tmp_path / "zip_repo" / "src" / "frown" / "updater.py"
+    zip_pkg.parent.mkdir(parents=True)
+    (tmp_path / "zip_repo" / "pyproject.toml").write_text('[project]\nname="frown"\n', encoding="utf-8")
+    assert detect_install_mode(package_file=zip_pkg) == ("editable_zip", (tmp_path / "zip_repo").resolve())
+
+    whl_pkg = tmp_path / "venv" / "site-packages" / "frown" / "updater.py"
+    whl_pkg.parent.mkdir(parents=True)
+    assert detect_install_mode(package_file=whl_pkg) == ("wheel", (tmp_path / "venv" / "site-packages").resolve())
+
+    # 4. SHA-256 mismatch and Zip Slip path traversal are rejected before touching anything
+    good_whl = tmp_path / "good.whl"
+    with zipfile.ZipFile(good_whl, "w") as zf:
+        zf.writestr("frown/__init__.py", '__version__ = "9.9.9"\n')
+        zf.writestr("frown-9.9.9.dist-info/METADATA", "Metadata-Version: 2.1\nName: frown\nVersion: 9.9.9\nRequires-Dist: rich>=13.0\nRequires-Dist: pytest>=8.0; extra == \"dev\"\n")
+    good_sha = hashlib.sha256(good_whl.read_bytes()).hexdigest()
+    deps = _verify_and_validate_wheel(good_whl, good_sha)
+    assert deps == ["rich>=13.0"]
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        _verify_and_validate_wheel(good_whl, "a" * 64)
+
+    evil_whl = tmp_path / "evil.whl"
+    with zipfile.ZipFile(evil_whl, "w") as zf:
+        zf.writestr("../escape.txt", "pwn")
+        zf.writestr("frown/__init__.py", '__version__ = "9.9.9"\n')
+    evil_sha = hashlib.sha256(evil_whl.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="Unsafe path"):
+        _verify_and_validate_wheel(evil_whl, evil_sha)
+
+    # 5. Active lock from another live PID defers update cleanly without modifying anything
+    acc_dir = tmp_path / "accounts"
+    locks_dir = acc_dir / ".locks"
+    locks_dir.mkdir(parents=True)
+    ppid = os.getppid()
+    if ppid and ppid != os.getpid():
+        (locks_dir / "other.lock").write_text(str(ppid), encoding="utf-8")
+        monkeypatch.setattr(
+            "frown.updater.fetch_latest_manifest",
+            lambda **kw: {
+                "version": "99.0.0",
+                "tag": "v99.0.0",
+                "wheel": "frown-99.0.0-py3-none-any.whl",
+                "sha256": good_sha,
+                "wheel_url": "https://github.com/Mik1703/frown/releases/download/v99.0.0/frown-99.0.0-py3-none-any.whl",
+                "allow_localhost_http": False,
+            },
+        )
+        res = check_and_apply_update(force_check=True, accounts_dir=acc_dir, data_dir=tmp_path / "data")
+        assert res.status == "notice" and "deferred" in res.message.lower()
+
+    # 6. Prefs default auto_update=True, CLI parser flags, and --self-check passes cleanly
+    assert FrownPrefs().auto_update is True
+    save_prefs(FrownPrefs(auto_update=False), accounts_dir=tmp_path / "pdir")
+    assert load_prefs(accounts_dir=tmp_path / "pdir").auto_update is False
+    ap = build_parser()
+    assert ap.parse_args(["--no-update", "accounts"]).no_update is True
+    assert ap.parse_args(["--version"]).version is True
+    assert ap.parse_args(["--self-check"]).self_check is True
+    a_up = ap.parse_args(["update", "--check"])
+    assert a_up.cmd == "update" and a_up.check is True
+    assert perform_self_check() == 0
+    assert __version__ == "0.3.1"
