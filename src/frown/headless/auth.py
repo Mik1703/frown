@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlparse
 
+from ..paths import DEFAULT_ACCOUNTS_DIR, REPO_ROOT
 from .protocol import (
     HeadlessApiClient,
     LoginApiClient,
@@ -31,9 +32,6 @@ from .protocol import (
     normalize_platform,
     resolve_platform_id,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_ACCOUNTS_DIR = REPO_ROOT / "accounts"
 
 BNID_CLIENT_ID = "lgndsdt_ww"
 BNID_REDIRECT_URI = "https://dble.bn-ent.net/"

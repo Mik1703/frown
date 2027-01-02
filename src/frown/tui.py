@@ -104,16 +104,53 @@ def read_key() -> str:
     old = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
-        if ch == "\x03":
-            return "ctrl_c"
-        if ch in ("\r", "\n"):
-            return "enter"
-        if ch == "\x1b":
-            if select.select([sys.stdin], [], [], 0.04)[0]:
-                seq = sys.stdin.read(2)
-                return {"[A": "up", "[B": "down", "[C": "right", "[D": "left"}.get(seq, "esc")
+        # Read raw bytes directly from the OS fd (NOT buffered sys.stdin.read),
+        # otherwise Python's TextIOWrapper consumes the full arrow escape sequence
+        # (`\x1b[B`) on the first read and select() sees an empty fd -> fake ESC!
+        raw = os.read(fd, 1)
+        if not raw:
             return "esc"
+        if raw == b"\x03":
+            return "ctrl_c"
+        if raw in (b"\r", b"\n"):
+            return "enter"
+        if raw == b"\x1b":
+            seq = bytearray()
+            while len(seq) < 2 and select.select([fd], [], [], 0.04)[0]:
+                nxt = os.read(fd, 1)
+                if not nxt:
+                    break
+                seq.extend(nxt)
+            if not seq:
+                return "esc"
+            seq_s = seq.decode("latin1", errors="ignore")
+            arrow_map = {
+                "[A": "up",
+                "[B": "down",
+                "[C": "right",
+                "[D": "left",
+                "OA": "up",
+                "OB": "down",
+                "OC": "right",
+                "OD": "left",
+            }
+            if seq_s in arrow_map:
+                return arrow_map[seq_s]
+            # Drain any remaining bytes of longer CSI sequences (e.g. `[1;5A`, `[5~`)
+            extra = bytearray(seq)
+            for _ in range(8):
+                if not select.select([fd], [], [], 0.005)[0]:
+                    break
+                nxt = os.read(fd, 1)
+                if not nxt:
+                    break
+                extra.extend(nxt)
+                if 0x40 <= nxt[0] <= 0x7E:
+                    break
+            if extra[:1] == b"[" and extra[-1:] in (b"A", b"B", b"C", b"D"):
+                return {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}[bytes(extra[-1:])]
+            return "esc"
+        ch = raw.decode("utf-8", errors="ignore")
         low = ch.lower()
         if low in ("w", "k"):
             return "up"

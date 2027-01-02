@@ -91,6 +91,8 @@ def find_chromium_browser() -> str | None:
             [
                 "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
                 "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+                "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
             ]
         )
 
@@ -98,7 +100,19 @@ def find_chromium_browser() -> str | None:
         if path and os.path.isfile(path):
             return path
 
-    for name in ("msedge", "chrome", "google-chrome", "chromium", "chromium-browser"):
+    for name in (
+        "msedge",
+        "microsoft-edge",
+        "microsoft-edge-stable",
+        "google-chrome",
+        "google-chrome-stable",
+        "chrome",
+        "brave-browser",
+        "brave-browser-stable",
+        "brave",
+        "chromium",
+        "chromium-browser",
+    ):
         found = shutil.which(name)
         if found:
             return found

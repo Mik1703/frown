@@ -21,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..paths import DEFAULT_DATA_DIR
 from .codec import (
     _proto_fields,
     decode_present_ids,
@@ -31,7 +32,7 @@ from .codec import (
 LOGIN_HOST = "ul2ahv9ohheiyu3t.dblgnds.channel.or.jp"
 LOGIN_PORT = 34210
 DEFAULT_API_VERSION = 277  # v6.34.0
-VERSION_CONFIG_PATH = Path(__file__).resolve().parents[3] / "data" / "api" / "version.json"
+VERSION_CONFIG_PATH = DEFAULT_DATA_DIR / "version.json"
 
 
 def get_configured_api_version() -> int:

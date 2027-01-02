@@ -26,8 +26,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_DATA_DIR = REPO_ROOT / "data" / "api"
+from ..paths import DEFAULT_DATA_DIR, REPO_ROOT
 
 MASTER_CDN_BASE = "https://nah3ohdioj7ye3sh.dblgnds.channel.or.jp/clientdata"
 MASTER_SCHEMA_VERSION = 2

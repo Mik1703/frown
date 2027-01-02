@@ -26,7 +26,14 @@ Start the interactive menu:
 frown
 ```
 
-On Windows, if Python's `Scripts` folder isn't on your `PATH`, run `.\frown.cmd` or `.\frown.ps1` from inside the `frown` folder instead.
+- **Windows:** if `python` opens the Microsoft Store, use `py -m pip install -e .` instead. If `frown` isn't on your `PATH`, run `.\frown.cmd` or `.\frown.ps1` from inside the `frown` folder (or `py -m frown.cli`).
+- **Linux / macOS:** on systems that block global `pip` installs (Ubuntu 24+, Debian 12+, Homebrew Python), use a virtual environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+```
 
 ## Usage
 

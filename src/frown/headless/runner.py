@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from ..paths import DEFAULT_DATA_DIR, DEFAULT_UPLOAD_TEMPLATE, REPO_ROOT
 from .auth import AccountCredentials, account_lock, save_account
 from .codec import (
     ALL_MISSION_TYPES,
@@ -19,12 +20,10 @@ from .codec import (
 from .master_sync import sync_masters_from_cdn
 from .protocol import CodebookError, HeadlessApiClient, resolve_platform_id
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_STORY_MASTER = REPO_ROOT / "data" / "api" / "story_master_dump.json"
-DEFAULT_EVENT_MASTER = REPO_ROOT / "data" / "api" / "event_master_dump.json"
-DEFAULT_CHAR_TAGS = REPO_ROOT / "data" / "api" / "character_tags_dump.json"
-DEFAULT_UPLOAD_TEMPLATE = REPO_ROOT / "data" / "api" / "templates" / "story_upload_template.gz"
-DEFAULT_PERM_BANNERS = REPO_ROOT / "data" / "api" / "permanent_event_banners.json"
+DEFAULT_STORY_MASTER = DEFAULT_DATA_DIR / "story_master_dump.json"
+DEFAULT_EVENT_MASTER = DEFAULT_DATA_DIR / "event_master_dump.json"
+DEFAULT_CHAR_TAGS = DEFAULT_DATA_DIR / "character_tags_dump.json"
+DEFAULT_PERM_BANNERS = DEFAULT_DATA_DIR / "permanent_event_banners.json"
 
 EVENT_TAB_LABELS: dict[int, str] = {
     0: "Recommended",

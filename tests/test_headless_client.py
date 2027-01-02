@@ -2030,3 +2030,57 @@ def test_unlink_not_found_1003_syncs_guest_and_tui_receipt_errors(tmp_path, monk
     monkeypatch.setattr(tui, "_refresh_status", _fail_refresh)
     tui._flow_login_bnid()
     assert tui.toast is not None and tui.toast[1] == "error" and "1006" in tui.toast[0]
+
+
+def test_runtime_paths_non_editable_fallback_and_cross_platform_browsers(tmp_path, monkeypatch):
+    """Verify safe runtime root resolution, bundled upload template, and Linux/macOS browser detection."""
+    from frown.headless import browser_auth
+    from frown.paths import BUNDLED_UPLOAD_TEMPLATE, resolve_runtime_root, resolve_upload_template
+
+    # 1. Bundled template exists and matches repo data/api/templates/story_upload_template.gz byte-for-byte
+    assert BUNDLED_UPLOAD_TEMPLATE.is_file()
+    repo_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+    assert BUNDLED_UPLOAD_TEMPLATE.read_bytes() == repo_tpl.read_bytes()
+
+    # 2. Non-editable install (simulated inside site-packages) never writes into site-packages
+    fake_site_pkg = tmp_path / "venv" / "lib" / "python3.12" / "site-packages" / "frown" / "paths.py"
+    fake_site_pkg.parent.mkdir(parents=True)
+    fake_home = tmp_path / "userhome"
+    fake_cwd = tmp_path / "random_dir"
+    fake_home.mkdir()
+    fake_cwd.mkdir()
+    monkeypatch.delenv("FROWN_HOME", raising=False)
+    resolved = resolve_runtime_root(package_file=fake_site_pkg, cwd=fake_cwd, home=fake_home)
+    assert resolved == fake_home.resolve() / ".frown"
+    # Template resolves to bundled copy even when runtime_root has no data/api/templates/
+    assert resolve_upload_template(resolved) == BUNDLED_UPLOAD_TEMPLATE
+
+    # 3. Non-editable install launched from inside a frown folder picks cwd cleanly
+    (fake_cwd / "accounts").mkdir()
+    assert resolve_runtime_root(package_file=fake_site_pkg, cwd=fake_cwd, home=fake_home) == fake_cwd.resolve()
+
+    # 4. FROWN_HOME env override takes priority
+    custom_home = tmp_path / "custom_frown"
+    monkeypatch.setenv("FROWN_HOME", str(custom_home))
+    assert resolve_runtime_root(package_file=fake_site_pkg, cwd=fake_cwd, home=fake_home) == custom_home.resolve()
+    monkeypatch.delenv("FROWN_HOME", raising=False)
+
+    # 5. Browser detection covers Linux Edge/Brave and macOS Brave
+    monkeypatch.setattr(browser_auth.os, "name", "posix")
+    monkeypatch.setattr(browser_auth.os.path, "isfile", lambda p: "Brave Browser.app" in p)
+    assert "Brave Browser.app" in (browser_auth.find_chromium_browser() or "")
+
+    monkeypatch.setattr(browser_auth.os.path, "isfile", lambda p: False)
+    monkeypatch.setattr(
+        browser_auth.shutil,
+        "which",
+        lambda name: "/usr/bin/microsoft-edge" if name == "microsoft-edge" else None,
+    )
+    assert browser_auth.find_chromium_browser() == "/usr/bin/microsoft-edge"
+
+    monkeypatch.setattr(
+        browser_auth.shutil,
+        "which",
+        lambda name: "/usr/bin/brave-browser" if name == "brave-browser" else None,
+    )
+    assert browser_auth.find_chromium_browser() == "/usr/bin/brave-browser"
