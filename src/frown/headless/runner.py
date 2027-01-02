@@ -18,7 +18,7 @@ from .codec import (
     filter_story_stages,
 )
 from .master_sync import sync_masters_from_cdn
-from .protocol import CodebookError, HeadlessApiClient, resolve_platform_id
+from .protocol import CodebookError, EQUIPMENT_LAMP_GREEN, HeadlessApiClient, resolve_platform_id
 
 DEFAULT_STORY_MASTER = DEFAULT_DATA_DIR / "story_master_dump.json"
 DEFAULT_EVENT_MASTER = DEFAULT_DATA_DIR / "event_master_dump.json"
@@ -70,8 +70,51 @@ SPEED_PRESETS: dict[str, dict[str, float]] = {
     "turbo": {"battle_delay": 0.0, "inter_stage_delay": 0.05},
 }
 
-# Stamina-empty status codes (refuse to spend CC and stop cleanly)
-STAMINA_EMPTY_STATUSES = {30101, 30102, 30103}
+# Stamina-empty status codes (live-verified: 13001; refuse to spend CC and stop cleanly)
+STAMINA_EMPTY_STATUSES = {13001, 30101, 30102, 30103}
+
+# Equipment-inventory-full status code (live-verified: 11150 on PlayStoryBattle when > max_equipment_num)
+EQUIPMENT_FULL_STATUSES = {11150}
+
+
+def select_junk_equipments(
+    equips: list[dict[str, Any]],
+    *,
+    equipped_ids: set[int] | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Return strictly untouched low-roll green-slot-1 junk equipment safe to sell.
+
+    All 6 safety conditions MUST hold:
+      1. `lockFlag == 0` (unlocked)
+      2. `frameType == 0` (main inventory, never Equipment Archive/vault)
+      3. `insId` not equipped on any saved party
+      4. `slot2AbilityId < 0` and `slot3AbilityId < 0` (only 1 slot — never upgraded)
+      5. `unlockedOnce == 0`, `resetOnce == 0`, `upgradedOnce == 0` (untouched raw drop)
+      6. `slot1Lamp == EQUIPMENT_LAMP_GREEN (2)` (green slot 1 ONLY — never touches
+         fixed/unique `1`, yellow/gold `3`, or red `4` slot-1 drops)
+
+    Sorted weakest slot-1 roll first so lowest-value drops are sold first.
+    """
+    eq_set = equipped_ids or set()
+    junk = [
+        e
+        for e in equips
+        if int(e.get("lockFlag", 1)) == 0
+        and int(e.get("frameType", 1)) == 0
+        and int(e.get("insId", -1)) >= 0
+        and int(e.get("insId", -1)) not in eq_set
+        and int(e.get("slot2AbilityId", 0)) < 0
+        and int(e.get("slot3AbilityId", 0)) < 0
+        and int(e.get("unlockedOnce", 1)) == 0
+        and int(e.get("resetOnce", 1)) == 0
+        and int(e.get("upgradedOnce", 1)) == 0
+        and int(e.get("slot1Lamp", 0)) == EQUIPMENT_LAMP_GREEN
+    ]
+    junk.sort(key=lambda e: (int(e.get("slot1Effect1", 0)), int(e.get("insId", 0))))
+    if limit is not None:
+        return junk[: max(0, int(limit))]
+    return junk
 
 # Event-level skip statuses (event key/restriction/expired/locked — skip cleanly)
 EVENT_SKIP_STATUSES = {
@@ -525,6 +568,106 @@ class HeadlessRunner:
             out["special_banners"] = special_banners
         return out
 
+    def inspect_junk_equipments(
+        self,
+        *,
+        equipped_ids: set[int] | None = None,
+        max_sell: int = 60,
+    ) -> dict[str, Any]:
+        """Fetch Equipment inventory on-demand and count safe green-slot-1 junk equips."""
+        if not hasattr(self.api, "get_equipment_inventory"):
+            return {"totalEquips": 0, "junkCount": 0, "sellCount": 0, "candidates": []}
+        equips = self.api.get_equipment_inventory()
+        all_junk = select_junk_equipments(equips, equipped_ids=equipped_ids)
+        batch = all_junk[: max(1, int(max_sell))]
+        return {
+            "totalEquips": len(equips),
+            "junkCount": len(all_junk),
+            "sellCount": len(batch),
+            "candidates": batch,
+        }
+
+    def sell_junk_equipments(
+        self,
+        candidates: list[dict[str, Any]] | None = None,
+        *,
+        equipped_ids: set[int] | None = None,
+        max_sell: int = 60,
+        batch_size: int = 30,
+    ) -> dict[str, Any]:
+        """Sell safe green-slot-1 junk equipment in batches of 30 (bisecting on partial rejection)."""
+        if not hasattr(self.api, "sell_equipment"):
+            return {"ok": False, "sold": 0, "attempted": 0}
+        if candidates is None:
+            info = self.inspect_junk_equipments(equipped_ids=equipped_ids, max_sell=max_sell)
+            candidates = list(info["candidates"])
+        ids = [int(e["insId"]) for e in candidates[: max(0, int(max_sell))] if int(e.get("insId", -1)) >= 0]
+        if not ids:
+            return {"ok": True, "sold": 0, "attempted": 0}
+
+        sold_total = 0
+
+        def _sell_chunk(chunk: list[int]) -> None:
+            nonlocal sold_total
+            if not chunk:
+                return
+            r = self.api.sell_equipment(chunk)
+            if r.get("ok"):
+                sold_total += int(r.get("sold") or len(chunk))
+                return
+            # If one equip in the batch is equipped in Co-Op/ToP/GvG, bisect so the rest still sell safely
+            if len(chunk) > 1:
+                mid = len(chunk) // 2
+                _sell_chunk(chunk[:mid])
+                _sell_chunk(chunk[mid:])
+
+        step = max(1, min(30, int(batch_size)))
+        for i in range(0, len(ids), step):
+            _sell_chunk(ids[i : i + step])
+        return {"ok": sold_total > 0, "sold": sold_total, "attempted": len(ids)}
+
+    def _try_resolve_equipment_full(
+        self,
+        *,
+        auto_sell_junk_equip: bool,
+        on_equipment_full: Callable[[dict[str, Any]], bool] | None,
+        equipped_ids: set[int] | None,
+        max_sell: int = 60,
+    ) -> tuple[bool, int, str]:
+        """Handle Bandai `status=11150` (Equipment inventory full) safely.
+
+        Returns `(resolved_and_retry, sold_count, reason)`. Never sells anything unless
+        `auto_sell_junk_equip=True` or `on_equipment_full(info)` returns `True`.
+        """
+        try:
+            info = self.inspect_junk_equipments(equipped_ids=equipped_ids, max_sell=max_sell)
+        except Exception:
+            return False, 0, "inspect_failed"
+        if info["junkCount"] <= 0:
+            return False, 0, "no_safe_junk"
+
+        if auto_sell_junk_equip:
+            should_sell = True
+        elif on_equipment_full is not None:
+            should_sell = bool(
+                on_equipment_full(
+                    {
+                        "totalEquips": info["totalEquips"],
+                        "junkCount": info["junkCount"],
+                        "sellCount": info["sellCount"],
+                    }
+                )
+            )
+        else:
+            should_sell = False
+
+        if not should_sell:
+            return False, 0, "declined"
+
+        res = self.sell_junk_equipments(info["candidates"], max_sell=max_sell)
+        sold = int(res.get("sold") or 0)
+        return (sold > 0, sold, "sold" if sold > 0 else "sell_failed")
+
     def _candidate_parties(
         self,
         row: dict[str, Any],
@@ -715,6 +858,8 @@ class HeadlessRunner:
         battle_delay: float | None = None,
         inter_stage_delay: float | None = None,
         auto_claim: bool = True,
+        auto_sell_junk_equip: bool = False,
+        on_equipment_full: Callable[[dict[str, Any]], bool] | None = None,
         max_stages: int | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -755,6 +900,7 @@ class HeadlessRunner:
             "raid_synced": 0,
             "failed": [],
             "claim_sweeps": 0,
+            "equips_sold": 0,
             "status": "ok",
         }
 
@@ -772,7 +918,9 @@ class HeadlessRunner:
             int(items_state["partySupport"]),
         )
         all_parties = dict(items_state.get("parties") or {})
+        equipped_equip_ids = set(items_state.get("equippedEquipIds") or set())
         learned_party: dict[tuple[int, int, int], tuple[int, list[int], int]] = {}
+        eq_sell_approved = bool(auto_sell_junk_equip)
 
         if auto_claim:
             self.claim_all_rewards(permanent_only=True, include_daily=False, include_events=False)
@@ -867,11 +1015,35 @@ class HeadlessRunner:
                         summary["status"] = "stamina_empty"
                         summary["stopped_at"] = sid
                         return
+                    if res.get("status") in EQUIPMENT_FULL_STATUSES:
+                        summary["status"] = "equipment_full"
+                        summary["stopped_at"] = sid
+                        return
 
-            _try_cands()
-            # If all candidates failed on a long session (not stamina_empty), reconnect once and retry cleanly
-            if not stage_res.get("ok") and summary["status"] != "stamina_empty" and not (
-                first_fail and first_fail.get("status") == 15024
+            for _eq_attempt in range(4):
+                _try_cands()
+                if summary["status"] != "equipment_full":
+                    break
+                resolved, sold_n, eq_reason = self._try_resolve_equipment_full(
+                    auto_sell_junk_equip=eq_sell_approved,
+                    on_equipment_full=on_equipment_full,
+                    equipped_ids=equipped_equip_ids,
+                )
+                if not resolved:
+                    summary["equipment_full_reason"] = eq_reason
+                    break
+                summary["equips_sold"] += sold_n
+                summary["status"] = "ok"
+                summary.pop("stopped_at", None)
+                summary.pop("equipment_full_reason", None)
+                first_fail = None
+                stage_res = {"ok": False, "status": -1}
+
+            # If all candidates failed on a long session (not stamina_empty/equipment_full), reconnect once and retry cleanly
+            if (
+                not stage_res.get("ok")
+                and summary["status"] not in ("stamina_empty", "equipment_full")
+                and not (first_fail and first_fail.get("status") == 15024)
             ):
                 try:
                     self.reconnect()
@@ -886,7 +1058,7 @@ class HeadlessRunner:
             if stage_res.get("ok"):
                 summary["cleared"] += 1
                 locked_streak_by_diff[diff] = 0
-            elif summary["status"] != "stamina_empty" and row.get("prereqFor") is not None:
+            elif summary["status"] not in ("stamina_empty", "equipment_full") and row.get("prereqFor") is not None:
                 # Fallback raid sync for side-story prereq nodes that reject normal Play
                 rr = self.api.update_raid_story_status([sid])
                 if rr.get("ok"):
@@ -904,7 +1076,7 @@ class HeadlessRunner:
                             "status": stage_res.get("status"),
                         }
                     )
-            elif summary["status"] != "stamina_empty":
+            elif summary["status"] not in ("stamina_empty", "equipment_full"):
                 if stage_res.get("status") == 15024:
                     locked_streak_by_diff[diff] = locked_streak_by_diff.get(diff, 0) + 1
                 else:
@@ -937,7 +1109,7 @@ class HeadlessRunner:
                     }
                 )
 
-            if summary["status"] == "stamina_empty":
+            if summary["status"] in ("stamina_empty", "equipment_full"):
                 break
 
             # Periodic + sticky-flag permanent reward sweep (~every 50-60 stages or part boundary for fast pacing)
@@ -1487,6 +1659,8 @@ class HeadlessRunner:
         battle_delay: float | None = None,
         inter_stage_delay: float | None = None,
         auto_claim: bool = True,
+        auto_sell_junk_equip: bool = False,
+        on_equipment_full: Callable[[dict[str, Any]], bool] | None = None,
         max_stages: int | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -1517,6 +1691,7 @@ class HeadlessRunner:
             "skipped_groups": {},
             "failed": [],
             "claim_sweeps": 0,
+            "equips_sold": 0,
             "status": "ok",
         }
 
@@ -1536,6 +1711,7 @@ class HeadlessRunner:
             int(items_state["partySupport"]),
         )
         all_parties = dict(items_state.get("parties") or {})
+        equipped_equip_ids = set(items_state.get("equippedEquipIds") or set())
         owned_chars = [int(c) for c in (items_state.get("ownedChars") or []) if int(c) >= 0]
         char_zpower: dict[int, int] = {int(k): int(v) for k, v in (items_state.get("charZPower") or {}).items()}
         char_zenkai: dict[int, int] | None = (
@@ -1725,43 +1901,65 @@ class HeadlessRunner:
                 stage_res: dict[str, Any] = {"ok": False, "status": -1}
                 first_fail: dict[str, Any] | None = None
 
-                for _label, pid, members, sup, needs_up in cands:
-                    try:
-                        res = self.api.clear_story_stage(
-                            sid,
-                            party_id=pid,
-                            members=members,
-                            support_leader_id=sup,
-                            upload_template=upload_tpl if needs_up else None,
-                            challenge_mask=chal_mask if needs_up else 0,
-                            battle_delay=b_delay if needs_up else min(b_delay, 0.1),
-                        )
-                    except (EOFError, OSError):
-                        self.reconnect()
-                        res = self.api.clear_story_stage(
-                            sid,
-                            party_id=pid,
-                            members=members,
-                            support_leader_id=sup,
-                            upload_template=upload_tpl if needs_up else None,
-                            challenge_mask=chal_mask if needs_up else 0,
-                            battle_delay=b_delay if needs_up else min(b_delay, 0.1),
-                        )
-                    stage_res = res
-                    if res.get("ok"):
-                        if bel_key != (-1, -1, -1) and needs_up and not clean_bench:
-                            learned_party[bel_key] = (pid, members, sup)
+                for _eq_attempt in range(4):
+                    for _label, pid, members, sup, needs_up in cands:
+                        try:
+                            res = self.api.clear_story_stage(
+                                sid,
+                                party_id=pid,
+                                members=members,
+                                support_leader_id=sup,
+                                upload_template=upload_tpl if needs_up else None,
+                                challenge_mask=chal_mask if needs_up else 0,
+                                battle_delay=b_delay if needs_up else min(b_delay, 0.1),
+                            )
+                        except (EOFError, OSError):
+                            self.reconnect()
+                            res = self.api.clear_story_stage(
+                                sid,
+                                party_id=pid,
+                                members=members,
+                                support_leader_id=sup,
+                                upload_template=upload_tpl if needs_up else None,
+                                challenge_mask=chal_mask if needs_up else 0,
+                                battle_delay=b_delay if needs_up else min(b_delay, 0.1),
+                            )
+                        stage_res = res
+                        if res.get("ok"):
+                            if bel_key != (-1, -1, -1) and needs_up and not clean_bench:
+                                learned_party[bel_key] = (pid, members, sup)
+                            break
+                        if first_fail is None:
+                            first_fail = res
+                        st_code = res.get("status")
+                        if st_code in STAMINA_EMPTY_STATUSES:
+                            summary["status"] = "stamina_empty"
+                            summary["stopped_at"] = sid
+                            break
+                        if st_code in EQUIPMENT_FULL_STATUSES:
+                            summary["status"] = "equipment_full"
+                            summary["stopped_at"] = sid
+                            break
+                        # Fast-exit candidate loop on event closed / key required / limit-gated / prereq locked
+                        if st_code in (15006, 15019, 15020, 15024, 30300):
+                            break
+
+                    if summary["status"] != "equipment_full":
                         break
-                    if first_fail is None:
-                        first_fail = res
-                    st_code = res.get("status")
-                    if st_code in STAMINA_EMPTY_STATUSES:
-                        summary["status"] = "stamina_empty"
-                        summary["stopped_at"] = sid
+                    resolved, sold_n, eq_reason = self._try_resolve_equipment_full(
+                        auto_sell_junk_equip=bool(auto_sell_junk_equip),
+                        on_equipment_full=on_equipment_full,
+                        equipped_ids=equipped_equip_ids,
+                    )
+                    if not resolved:
+                        summary["equipment_full_reason"] = eq_reason
                         break
-                    # Fast-exit candidate loop on event closed / key required / limit-gated / prereq locked
-                    if st_code in (15006, 15019, 15020, 15024, 30300):
-                        break
+                    summary["equips_sold"] += sold_n
+                    summary["status"] = "ok"
+                    summary.pop("stopped_at", None)
+                    summary.pop("equipment_full_reason", None)
+                    first_fail = None
+                    stage_res = {"ok": False, "status": -1}
 
                 if not stage_res.get("ok") and first_fail is not None:
                     stage_res = first_fail
@@ -1775,7 +1973,7 @@ class HeadlessRunner:
                     skipped_sids.discard(sid)
                     last_cleared_grp = grp
                     cleared_since_refresh += 1
-                elif summary["status"] == "stamina_empty":
+                elif summary["status"] in ("stamina_empty", "equipment_full"):
                     pass
                 elif st_code in EVENT_SKIP_STATUSES:
                     reason = f"{EVENT_SKIP_STATUSES[st_code]} (status={st_code})"
@@ -1807,7 +2005,7 @@ class HeadlessRunner:
                         }
                     )
 
-                if summary["status"] == "stamina_empty":
+                if summary["status"] in ("stamina_empty", "equipment_full"):
                     break
 
                 stages_since_claim += 1
@@ -1826,7 +2024,7 @@ class HeadlessRunner:
             summary["claim_sweeps"] += 1
 
         # Pass 2: if new characters or Z-Power unlocked during Pass 1, immediately re-attempt roster-skipped stages!
-        if summary["status"] != "stamina_empty" and roster_skipped_rows and summary["cleared"] > 0:
+        if summary["status"] not in ("stamina_empty", "equipment_full") and roster_skipped_rows and summary["cleared"] > 0:
             new_owned, new_zpow = _refresh_roster(sweep_first=False)
             roster_grew = bool(new_owned - initial_owned) or any(
                 int(new_zpow.get(c, 0)) > int(initial_zpow.get(c, 0)) for c in new_zpow

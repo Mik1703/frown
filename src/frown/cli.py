@@ -164,7 +164,9 @@ def _format_error(exc: Exception) -> str:
                 "Import it again after Bandai's 24-hour transfer cooldown."
             ),
             7001: "In-game name rejected by Bandai's word filter — try a different IGN.",
+            11150: "Equipment inventory is full — sell unused Equipment or allow junk-equip selling to continue.",
             11151: "Mission progress upload was interrupted or mismatched — retry the stage.",
+            13001: "Out of Energy (stopped safely with 0 CC spent).",
             15014: "Party rejected for this stage (character/restriction mismatch).",
             15015: "Duplicate character in party preset.",
             15016: "Selected fighter is not in that party preset.",
@@ -813,6 +815,7 @@ class FrownController:
         mode: str = "all",
         max_stages: int | None = None,
         auto_claim: bool = True,
+        auto_sell_junk_equip: bool = False,
         as_json: bool = False,
     ) -> int:
         creds = self.resolve_account(account)
@@ -842,6 +845,7 @@ class FrownController:
                     include_hard=inc_hard,
                     speed=speed,
                     auto_claim=auto_claim,
+                    auto_sell_junk_equip=auto_sell_junk_equip,
                     max_stages=max_stages,
                 )
                 print(json.dumps(res, indent=2))
@@ -880,6 +884,22 @@ class FrownController:
                     meta = f"{spd_txt} · sweeps={sweeps}" + (f" · fail={fails}" if fails else "")
                     progress.update(task_id, total=total or None, completed=idx, stage=stg_lbl, meta=meta)
 
+                def _on_eq_full(info: dict[str, Any]) -> bool:
+                    if not sys.stdin.isatty():
+                        return False
+                    progress.stop()
+                    try:
+                        console.print(
+                            f"\n[bold yellow]Equipment inventory is full ({info['totalEquips']} items, status=11150).[/bold yellow]\n"
+                            "[dim]Only unlocked, unequipped, un-upgraded green-slot-1 drops are sold — "
+                            "locked, equipped, upgraded, yellow/red slot-1, and special equips are never touched.[/dim]"
+                        )
+                        return _confirm(
+                            f"Sell {info['sellCount']} untouched green-slot-1 junk equips (of {info['junkCount']} found) and continue?"
+                        )
+                    finally:
+                        progress.start()
+
                 res = runner.farm_story(
                     only_incomplete=incomplete,
                     parts=part_set,
@@ -887,6 +907,8 @@ class FrownController:
                     include_hard=inc_hard,
                     speed=speed,
                     auto_claim=auto_claim,
+                    auto_sell_junk_equip=auto_sell_junk_equip,
+                    on_equipment_full=_on_eq_full,
                     max_stages=max_stages,
                     on_progress=_on_prog,
                 )
@@ -902,6 +924,18 @@ class FrownController:
         tbl.add_column(style="bold cyan", justify="right")
         tbl.add_column()
         tbl.add_row("Result", f"[bold]{st_name}[/bold]  ({res.get('cleared', 0)}/{res.get('pending_count', 0)} cleared, {len(res.get('failed') or [])} failed)")
+        if res.get("equips_sold"):
+            tbl.add_row("Equips Sold", f"{res['equips_sold']} junk (green slot-1)")
+        if st_name == "equipment_full":
+            reason = res.get("equipment_full_reason")
+            note = (
+                "Stopped cleanly: Equipment box full (11150) — no safe green-slot-1 junk found. Free space in-game and resume."
+                if reason == "no_safe_junk"
+                else "Stopped cleanly: Equipment box full (11150) — no equipment sold."
+            )
+            tbl.add_row("Note", f"[yellow]{note}[/yellow]")
+        elif st_name == "stamina_empty":
+            tbl.add_row("Note", "[yellow]Stopped cleanly: Out of Energy (0 CC spent).[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · auto-claim sweeps={res.get('claim_sweeps', 0)}")
         tbl.add_row("Z Level", _fmt_delta(before.get("zlv"), after.get("zlv")))
         tbl.add_row("Chrono Crystals", _fmt_delta(before.get("cc"), after.get("cc"), "CC"))
@@ -936,6 +970,7 @@ class FrownController:
         speed: str = "fast",
         max_stages: int | None = None,
         auto_claim: bool = True,
+        auto_sell_junk_equip: bool = False,
         as_json: bool = False,
     ) -> int:
         creds = self.resolve_account(account)
@@ -999,6 +1034,7 @@ class FrownController:
                     group_ids=group_set,
                     speed=speed,
                     auto_claim=auto_claim,
+                    auto_sell_junk_equip=auto_sell_junk_equip,
                     max_stages=max_stages,
                 )
                 print(json.dumps(res, indent=2))
@@ -1027,12 +1063,30 @@ class FrownController:
                     meta = f"cleared={ev.get('cleared', 0)} · skipped={ev.get('skipped_restricted', 0)} · sweeps={ev.get('claim_sweeps', 0)}"
                     progress.update(tid, total=tot or None, completed=idx, stage=lbl[:24], meta=meta)
 
+                def _on_eq_full(info: dict[str, Any]) -> bool:
+                    if not sys.stdin.isatty():
+                        return False
+                    progress.stop()
+                    try:
+                        console.print(
+                            f"\n[bold yellow]Equipment inventory is full ({info['totalEquips']} items, status=11150).[/bold yellow]\n"
+                            "[dim]Only unlocked, unequipped, un-upgraded green-slot-1 drops are sold — "
+                            "locked, equipped, upgraded, yellow/red slot-1, and special equips are never touched.[/dim]"
+                        )
+                        return _confirm(
+                            f"Sell {info['sellCount']} untouched green-slot-1 junk equips (of {info['junkCount']} found) and continue?"
+                        )
+                    finally:
+                        progress.start()
+
                 res = runner.farm_events(
                     only_incomplete=only_incomplete,
                     zero_en_only=zero_en_only,
                     group_ids=group_set,
                     speed=speed,
                     auto_claim=auto_claim,
+                    auto_sell_junk_equip=auto_sell_junk_equip,
+                    on_equipment_full=_on_eq_full,
                     max_stages=max_stages,
                     on_progress=_on_prog,
                 )
@@ -1041,14 +1095,29 @@ class FrownController:
 
             after = runner.get_status()
 
+        st_name = res.get("status", "ok")
         tbl = Table.grid(padding=(0, 2))
         tbl.add_column(style="bold cyan", justify="right")
         tbl.add_column()
         tbl.add_row(
             "Result",
-            f"[bold]{res.get('status', 'ok')}[/bold]  ({res.get('cleared', 0)} cleared, "
+            f"[bold]{st_name}[/bold]  ({res.get('cleared', 0)} cleared, "
             f"{res.get('skipped_restricted', 0)} restricted/skipped, {len(res.get('failed') or [])} failed)",
         )
+        if res.get("failed"):
+            tbl.add_row("First Failure", f"[yellow]{_format_failed_summary(res['failed'])}[/yellow]")
+        if res.get("equips_sold"):
+            tbl.add_row("Equips Sold", f"{res['equips_sold']} junk (green slot-1)")
+        if st_name == "equipment_full":
+            reason = res.get("equipment_full_reason")
+            note = (
+                "Stopped cleanly: Equipment box full (11150) — no safe green-slot-1 junk found. Free space in-game and resume."
+                if reason == "no_safe_junk"
+                else "Stopped cleanly: Equipment box full (11150) — no equipment sold."
+            )
+            tbl.add_row("Note", f"[yellow]{note}[/yellow]")
+        elif st_name == "stamina_empty":
+            tbl.add_row("Note", "[yellow]Stopped cleanly: Out of Energy (0 CC spent).[/yellow]")
         if res.get("locked_by_story_count"):
             tbl.add_row("Story-Locked", f"[yellow]{res['locked_by_story_count']} stage(s) need more Main Story progress[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · claim sweeps={res.get('claim_sweeps', 0)}")
@@ -1056,11 +1125,12 @@ class FrownController:
         tbl.add_row("Chrono Crystals", _fmt_delta(before.get("cc"), after.get("cc"), "CC"))
         tbl.add_row("Zeni", _fmt_delta(before.get("zeni"), after.get("zeni")))
         tbl.add_row("Skip Tickets", _fmt_delta(before.get("skipTickets"), after.get("skipTickets")))
+        ok = not res.get("failed") and st_name in ("ok", "up_to_date")
         console.print(
             Panel(
                 tbl,
                 title=f"[bold]Event Farm Receipt[/bold] · {creds.name}",
-                border_style="green" if not res.get("failed") else "yellow",
+                border_style="green" if ok else "yellow",
                 box=box.ROUNDED,
                 expand=False,
             )
@@ -1379,6 +1449,7 @@ def build_parser() -> argparse.ArgumentParser:
     sf.add_argument("--mode", choices=["all", "normal", "hard"], default="all")
     sf.add_argument("--max-stages", type=int, help="Optional cap on stages to run")
     sf.add_argument("--no-claim", action="store_true", help="Disable automatic reward sweeps during farming")
+    sf.add_argument("--auto-sell-junk", action="store_true", help="Auto-sell untouched green-slot-1 junk equips if box is full (status=11150)")
 
     # events
     ev_cmd = sub.add_parser("events", help="Discover and farm unlocked live Event Story stages")
@@ -1390,6 +1461,7 @@ def build_parser() -> argparse.ArgumentParser:
     ev_cmd.add_argument("--speed", choices=sorted(SPEED_PRESETS.keys()), default="fast")
     ev_cmd.add_argument("--max-stages", type=int, help="Optional cap on event stages to run")
     ev_cmd.add_argument("--no-claim", action="store_true", help="Disable automatic reward sweeps")
+    ev_cmd.add_argument("--auto-sell-junk", action="store_true", help="Auto-sell untouched green-slot-1 junk equips if box is full (status=11150)")
 
     # legacy `account <subcmd>` compatibility
     acc = sub.add_parser("account", help="Legacy account management subgroup")
@@ -1522,6 +1594,7 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             mode=args.mode,
             max_stages=args.max_stages,
             auto_claim=not args.no_claim,
+            auto_sell_junk_equip=bool(getattr(args, "auto_sell_junk", False)),
             as_json=as_json,
         )
     if cmd == "events":
@@ -1534,6 +1607,7 @@ def dispatch(controller: FrownController, args: argparse.Namespace) -> int:
             speed=args.speed,
             max_stages=args.max_stages,
             auto_claim=not args.no_claim,
+            auto_sell_junk_equip=bool(getattr(args, "auto_sell_junk", False)),
             as_json=as_json,
         )
     if cmd == "account":
@@ -1612,6 +1686,7 @@ def _make_prompt_session(controller: FrownController):
                 "android",
                 "ios",
                 "--farm",
+                "--auto-sell-junk",
                 "--parts",
                 "--mode",
                 "--yes",

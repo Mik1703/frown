@@ -99,6 +99,7 @@ CMD_GET_STORY_INFO_PROTO = 0x117A
 CMD_UPDATE_RAID_STORY_STATUS_PROTO = 0x117C
 CMD_EXECUTE_GASHA = 0x1250
 CMD_UPDATE_PARTY_INFO = 0x1301
+CMD_SELL_EQUIPMENT = 0x1308
 CMD_UPDATE_FAVORITE_CHARACTER = 0x1318
 CMD_GET_DISPATCH_INFO = 0x1451
 CMD_COMPLETE_DISPATCH_PROTO = 0x1456
@@ -163,7 +164,13 @@ SNS_GPGS = 5
 # Free Tutorial Summon (0 CC — the ONLY gasha allowed by default)
 TUTORIAL_FREE_GASHA_ID = 101
 
-# Only request the 6 GetItemsProto categories FROWN actually parses:
+# Live-verified Equipment slot1AbilityLamp values (APIProto.EquipmentInfo f5)
+EQUIPMENT_LAMP_FIXED = 1   # Special/unique fixed-roll equipment (NEVER sell)
+EQUIPMENT_LAMP_GREEN = 2   # Low-roll green slot 1 (raw junk drop)
+EQUIPMENT_LAMP_YELLOW = 3  # High-roll yellow/gold slot 1 (NEVER sell)
+EQUIPMENT_LAMP_RED = 4     # Near-max red slot 1 (NEVER sell)
+
+# Standard GetItemsProto categories (lean 6-category default)
 #   3=Z-Power (f1), 29=Awakening Z-Power (f14), 51=Supports (f29),
 #   103=Char Levels (f20), 1000=Values (f15), 1001=Parties (f21).
 # Skipping Equipment (7), Souls, Titles, Avatars, Sleeves, etc. prevents huge
@@ -310,6 +317,11 @@ def parse_common(data: bytes, pos: int = 0) -> tuple[dict[str, Any], int]:
 def _to_signed32(v: int) -> int:
     v &= 0xFFFFFFFF
     return v - 0x100000000 if v >= 0x80000000 else v
+
+
+def _to_signed64(v: int) -> int:
+    v &= 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
 
 
 def _now_ms() -> int:
@@ -1083,6 +1095,7 @@ class HeadlessApiClient:
         owned_supports: list[int] = []
         values: dict[str, str] = {}
         parties: dict[int, dict[str, Any]] = {}
+        equipped_equip_ids: set[int] = set()
         active_party_id = 0
 
         chunks: list[bytes] = []
@@ -1175,6 +1188,27 @@ class HeadlessApiClient:
                                             c_id = _to_signed32(int(cv))
                                         elif cf == 2 and cw == 0:
                                             sl = int(cv)
+                                        elif cf == 3 and cw == 0:
+                                            eq_ins = _to_signed64(int(cv))
+                                            if eq_ins >= 0:
+                                                equipped_equip_ids.add(eq_ins)
+                                        elif cf == 3 and cw == 2 and isinstance(cv, (bytes, bytearray)):
+                                            # Packed repeated int64 equipment instance IDs
+                                            ep = 0
+                                            eb = bytes(cv)
+                                            while ep < len(eb):
+                                                ev_val = 0
+                                                esh = 0
+                                                while ep < len(eb):
+                                                    eb0 = eb[ep]
+                                                    ep += 1
+                                                    ev_val |= (eb0 & 0x7F) << esh
+                                                    esh += 7
+                                                    if not (eb0 & 0x80):
+                                                        break
+                                                eq_ins = _to_signed64(ev_val)
+                                                if eq_ins >= 0:
+                                                    equipped_equip_ids.add(eq_ins)
                                     if 1 <= sl <= 6:
                                         slots[sl] = c_id
                                 elif pf == 5 and pw == 2:
@@ -1228,12 +1262,89 @@ class HeadlessApiClient:
             "partyMembers": party["members"],
             "partySupport": active_support,
             "parties": parties,
+            "equippedEquipIds": equipped_equip_ids,
             "ownedChars": owned_chars,
             "charZPower": char_zpower,
             "charZenkai": char_zenkai,
             "charLevel": char_level,
             "ownedSupports": owned_supports,
             "values": values,
+        }
+
+    def get_equipment_inventory(self, *, max_pages: int = 100) -> list[dict[str, Any]]:
+        """On-demand fetch of user Equipment inventory (`GetItemsProto` category=7).
+
+        Not requested during regular logins to keep veteran startup fast; called only
+        when Bandai returns `status=11150` (Equipment inventory full).
+        """
+        chunks: list[bytes] = []
+        page = 1
+        last_page = 1
+        while page <= last_page and page <= max_pages:
+            payload = encode_vlong(1) + struct.pack("<i", 7) + encode_vlong(0) + struct.pack("<i", page)
+            st, body = self._rpc(CMD_GET_ITEMS_PROTO, payload)
+            if st != 0:
+                raise CodebookError(
+                    f"GetItemsProto(cat=7, page={page}) failed status={st}",
+                    cmd_id=CMD_GET_ITEMS_PROTO,
+                    status=st,
+                )
+            _common, pos = parse_common(body, 0)
+            _p, _ps, last_page = struct.unpack_from("<iii", body, pos)
+            pos += 12
+            chunk, _ = decode_bytes_list(body, pos)
+            chunks.append(chunk)
+            page += 1
+
+        raw = _maybe_gunzip(b"".join(chunks)) if chunks else b""
+        equips: list[dict[str, Any]] = []
+        for fn, wt, val in _proto_fields(raw):
+            if fn != 4 or wt != 2:
+                continue
+            sub = {sf: int(sv) for sf, sw, sv in _proto_fields(val) if sw == 0}
+            ins_id = _to_signed64(sub.get(1, -1))
+            if ins_id < 0:
+                continue
+            equips.append(
+                {
+                    "insId": ins_id,
+                    "equipmentId": _to_signed32(sub.get(2, -1)),
+                    "lockFlag": int(sub.get(3, 0)),
+                    "slot1AbilityId": _to_signed32(sub.get(4, -1)),
+                    "slot1Lamp": int(sub.get(5, 0)),
+                    "slot1Effect1": _to_signed32(sub.get(6, 0)),
+                    "slot2AbilityId": _to_signed32(sub.get(11, -1)),
+                    "slot3AbilityId": _to_signed32(sub.get(18, -1)),
+                    "frameType": int(sub.get(25, 0)),
+                    "unlockedOnce": int(sub.get(26, 0)),
+                    "resetOnce": int(sub.get(27, 0)),
+                    "upgradedOnce": int(sub.get(28, 0)),
+                }
+            )
+        return equips
+
+    def sell_equipment(
+        self,
+        equipment_ins_ids: list[int],
+        *,
+        nonce: int | None = None,
+    ) -> dict[str, Any]:
+        """Sell equipment instance IDs via SellEquipmentRequest (0x1308 / cmdId=4872)."""
+        ids = [int(i) for i in equipment_ins_ids if int(i) >= 0]
+        if not ids:
+            return {"ok": True, "status": 0, "sold": 0, "common": {}}
+        payload = (
+            encode_vlong(len(ids))
+            + b"".join(struct.pack("<q", i) for i in ids)
+            + struct.pack("<q", nonce if nonce is not None else _now_ms())
+        )
+        st, body = self._rpc(CMD_SELL_EQUIPMENT, payload)
+        common, _ = parse_common(body, 0) if (st == 0 and len(body) >= 10) else ({}, 0)
+        return {
+            "ok": st == 0,
+            "status": st,
+            "sold": len(ids) if st == 0 else 0,
+            "common": common,
         }
 
     # ------------------------------------------------------------------ story & battle RPCs

@@ -18,6 +18,7 @@ class FrownPrefs:
     speed: str = "fast"
     auto_claim: bool = True
     include_daily_missions: bool = True
+    auto_sell_junk_equip: bool = False
     skip_stage: int = 10010101
     skip_runs: int = 1
     skip_batch: int = 1
@@ -44,6 +45,7 @@ class FrownPrefs:
             speed=str(data.get("speed") or "fast"),
             auto_claim=bool(data.get("auto_claim", True)),
             include_daily_missions=bool(data.get("include_daily_missions", True)),
+            auto_sell_junk_equip=bool(data.get("auto_sell_junk_equip", False)),
             skip_stage=int(data.get("skip_stage", 10010101) or 10010101),
             skip_runs=int(data.get("skip_runs", 1) or 1),
             skip_batch=int(data.get("skip_batch", 1) or 1),

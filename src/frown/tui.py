@@ -961,6 +961,11 @@ class FrownTUI:
                     value="daily_m",
                 ),
                 MenuItem(
+                    f"Auto-Sell Junk Equip   [ {'ON' if self.prefs.auto_sell_junk_equip else 'OFF'} ]",
+                    "On full box (11150): ON auto-sells, OFF asks first (green slot-1)",
+                    value="auto_sell_eq",
+                ),
+                MenuItem(
                     f"Skip-Farm Defaults     [ {self.prefs.skip_stage} · {self.prefs.skip_runs}x ]",
                     f"Ticket floor: {self.prefs.ticket_floor} · EN floor: {self.prefs.en_floor}",
                     value="skip_cfg",
@@ -993,6 +998,11 @@ class FrownTUI:
                 self.prefs.include_daily_missions = not self.prefs.include_daily_missions
                 self._save_prefs()
                 self.toast = (f"Daily Mission Claims set to {'ON' if self.prefs.include_daily_missions else 'OFF'}.", "success")
+            elif val == "auto_sell_eq":
+                self.prefs.auto_sell_junk_equip = not self.prefs.auto_sell_junk_equip
+                self._save_prefs()
+                mode_lbl = "ON (auto-sells green slot-1 junk on full box)" if self.prefs.auto_sell_junk_equip else "OFF (asks before selling)"
+                self.toast = (f"Auto-Sell Junk Equip set to {mode_lbl}.", "success")
             elif val == "skip_cfg":
                 st_s = self._prompt_text(
                     "SKIP-FARM SETTINGS",
@@ -1321,6 +1331,29 @@ class FrownTUI:
         except Exception as exc:
             self.toast = (self._fmt_err(exc), "error")
 
+    def _prompt_equipment_full(self, progress: Progress, info: dict[str, Any]) -> bool:
+        progress.stop()
+        try:
+            total_eq = int(info.get("totalEquips") or 0)
+            junk_n = int(info.get("junkCount") or 0)
+            sell_n = int(info.get("sellCount") or 0)
+            return self._confirm(
+                "EQUIPMENT BOX FULL",
+                f"Your Equipment inventory is full ({total_eq} items), so Bandai paused battles (status=11150).\n"
+                f"Sell {sell_n} untouched green-slot-1 junk equips (out of {junk_n} found) and continue farming?",
+                warning=(
+                    "Only unlocked, unequipped, un-upgraded green-slot-1 drops are sold — "
+                    "locked, equipped, upgraded, yellow/red slot-1, and special equips are never touched. "
+                    "(Enable 'Auto-Sell Junk Equip' in Settings to skip this prompt.)"
+                ),
+                confirm_label="Sell & Continue",
+                confirm_hint=f"Sell {sell_n} junk equips and resume",
+                subtitle="Bandai status=11150 · Equipment cap reached",
+                badge_text="EQUIP FULL",
+            )
+        finally:
+            progress.start()
+
     def _run_story(
         self,
         creds: AccountCredentials,
@@ -1389,6 +1422,8 @@ class FrownTUI:
                         include_hard=inc_hard,
                         speed=self.prefs.speed,
                         auto_claim=self.prefs.auto_claim,
+                        auto_sell_junk_equip=self.prefs.auto_sell_junk_equip,
+                        on_equipment_full=lambda info: self._prompt_equipment_full(progress, info),
                         on_progress=_on_prog,
                     )
                     if res.get("pending_count", 0) == 0:
@@ -1412,6 +1447,17 @@ class FrownTUI:
         )
         if res.get("failed"):
             tbl.add_row("First Failure", f"[yellow]{_format_failed_summary(res['failed'])}[/yellow]")
+        if res.get("equips_sold"):
+            tbl.add_row("Equips Sold", f"{res['equips_sold']} junk (green slot-1)")
+        if res.get("status") == "equipment_full":
+            reason = res.get("equipment_full_reason")
+            if reason == "no_safe_junk":
+                note = "Stopped cleanly: Equipment box full (11150) — no safe green-slot-1 junk found. Free space in-game and resume."
+            else:
+                note = "Stopped cleanly: Equipment box full (11150) — no equipment sold."
+            tbl.add_row("Note", f"[yellow]{note}[/yellow]")
+        elif res.get("status") == "stamina_empty":
+            tbl.add_row("Note", "[yellow]Stopped cleanly: Out of Energy (0 CC spent).[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · auto-claim sweeps={res.get('claim_sweeps', 0)}")
         tbl.add_row("Z Level", _fmt_delta(before.get("zlv"), after.get("zlv")))
         tbl.add_row("Chrono Crystals", _fmt_delta(before.get("cc"), after.get("cc"), "CC"))
@@ -1515,6 +1561,8 @@ class FrownTUI:
                         zero_en_only=zero_en_only,
                         speed=self.prefs.speed,
                         auto_claim=self.prefs.auto_claim,
+                        auto_sell_junk_equip=self.prefs.auto_sell_junk_equip,
+                        on_equipment_full=lambda info: self._prompt_equipment_full(progress, info),
                         on_progress=_on_prog,
                     )
                     if res.get("pending_count", 0) == 0:
@@ -1539,6 +1587,17 @@ class FrownTUI:
         )
         if res.get("failed"):
             tbl.add_row("First Failure", f"[yellow]{_format_failed_summary(res['failed'])}[/yellow]")
+        if res.get("equips_sold"):
+            tbl.add_row("Equips Sold", f"{res['equips_sold']} junk (green slot-1)")
+        if res.get("status") == "equipment_full":
+            reason = res.get("equipment_full_reason")
+            if reason == "no_safe_junk":
+                note = "Stopped cleanly: Equipment box full (11150) — no safe green-slot-1 junk found. Free space in-game and resume."
+            else:
+                note = "Stopped cleanly: Equipment box full (11150) — no equipment sold."
+            tbl.add_row("Note", f"[yellow]{note}[/yellow]")
+        elif res.get("status") == "stamina_empty":
+            tbl.add_row("Note", "[yellow]Stopped cleanly: Out of Energy (0 CC spent).[/yellow]")
         if res.get("locked_by_story_count"):
             tbl.add_row("Story-Locked", f"[yellow]{res['locked_by_story_count']} stage(s) need more Main Story[/yellow]")
         tbl.add_row("Elapsed", f"{res.get('elapsed_s', 0):.1f}s · claim sweeps={res.get('claim_sweeps', 0)}")
@@ -1546,12 +1605,13 @@ class FrownTUI:
         tbl.add_row("Chrono Crystals", _fmt_delta(before.get("cc"), after.get("cc"), "CC"))
         tbl.add_row("Zeni", _fmt_delta(before.get("zeni"), after.get("zeni")))
         tbl.add_row("Skip Tickets", _fmt_delta(before.get("skipTickets"), after.get("skipTickets")))
+        ok = not res.get("failed") and res.get("status") in ("ok", "up_to_date")
         self._show_message_screen(
             title=f"EVENT RECEIPT · {creds.name}",
             subtitle="0 CC spent · auto-skipped Story-locked & restricted groups",
-            badge=("COMPLETE" if not res.get("failed") else "FINISHED", "success" if not res.get("failed") else "warning"),
+            badge=("COMPLETE" if ok else "FINISHED", "success" if ok else "warning"),
             extra=tbl,
-            border_style="green" if not res.get("failed") else "yellow",
+            border_style="green" if ok else "yellow",
         )
 
     def _run_claim(self, creds: AccountCredentials) -> None:

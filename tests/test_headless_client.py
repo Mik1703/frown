@@ -2084,3 +2084,221 @@ def test_runtime_paths_non_editable_fallback_and_cross_platform_browsers(tmp_pat
         lambda name: "/usr/bin/brave-browser" if name == "brave-browser" else None,
     )
     assert browser_auth.find_chromium_browser() == "/usr/bin/brave-browser"
+
+
+def test_equipment_junk_filter_sell_wire_and_11150_13001_recovery(tmp_path):
+    """Verify strict 6-point green-slot-1 junk filter, SellEquipment (0x1308) bisect, and 11150/13001 handling."""
+    from frown.cli import _format_error, build_parser
+    from frown.headless.protocol import (
+        CMD_GET_STORY_INFO_PROTO,
+        CMD_SELL_EQUIPMENT,
+        EQUIPMENT_LAMP_FIXED,
+        EQUIPMENT_LAMP_GREEN,
+        EQUIPMENT_LAMP_RED,
+        EQUIPMENT_LAMP_YELLOW,
+        CodebookError,
+        decode_vlong,
+    )
+    from frown.headless.runner import select_junk_equipments
+    from frown.prefs import FrownPrefs, load_prefs, save_prefs
+
+    # 1. Strict 6-point junk filter: ONLY untouched unlocked unequipped main-box green-slot-1 (lamp==2)
+    def _mk_eq(ins_id: int, **kw):
+        base = {
+            "insId": ins_id,
+            "equipmentId": 30001,
+            "lockFlag": 0,
+            "slot1AbilityId": 1001,
+            "slot1Lamp": EQUIPMENT_LAMP_GREEN,
+            "slot1Effect1": 500,
+            "slot2AbilityId": -1,
+            "slot3AbilityId": -1,
+            "frameType": 0,
+            "unlockedOnce": 0,
+            "resetOnce": 0,
+            "upgradedOnce": 0,
+        }
+        base.update(kw)
+        return base
+
+    equips = [
+        _mk_eq(101, slot1Effect1=500),  # safe junk
+        _mk_eq(102, slot1Effect1=200),  # safe junk (weaker -> sorted first!)
+        _mk_eq(103, slot1Lamp=EQUIPMENT_LAMP_FIXED),   # fixed/special -> NEVER sell
+        _mk_eq(104, slot1Lamp=EQUIPMENT_LAMP_YELLOW),  # yellow/gold -> NEVER sell
+        _mk_eq(105, slot1Lamp=EQUIPMENT_LAMP_RED),     # red -> NEVER sell
+        _mk_eq(106, lockFlag=1),                       # locked -> NEVER sell
+        _mk_eq(107, frameType=1),                      # archive/vault -> NEVER sell
+        _mk_eq(108),                                   # equipped in Party -> NEVER sell
+        _mk_eq(109, slot2AbilityId=2001),              # slot 2 unlocked -> NEVER sell
+        _mk_eq(110, slot3AbilityId=3001),              # slot 3 unlocked -> NEVER sell
+        _mk_eq(111, upgradedOnce=1),                   # upgraded -> NEVER sell
+        _mk_eq(112, resetOnce=1),                      # rerolled -> NEVER sell
+        _mk_eq(113, unlockedOnce=1),                   # unlocked once -> NEVER sell
+    ]
+    junk = select_junk_equipments(equips, equipped_ids={108})
+    assert [e["insId"] for e in junk] == [102, 101]
+
+    # 2. Helper to build EquipmentInfo protobuf bytes for GetItemsProto(cat=7)
+    def _enc_eq_proto(e: dict) -> bytes:
+        neg1 = (1 << 64) - 1
+        s2 = neg1 if e["slot2AbilityId"] < 0 else e["slot2AbilityId"]
+        s3 = neg1 if e["slot3AbilityId"] < 0 else e["slot3AbilityId"]
+        body = (
+            _pf_varint(1, e["insId"])
+            + _pf_varint(2, e["equipmentId"])
+            + _pf_varint(3, e["lockFlag"])
+            + _pf_varint(4, e["slot1AbilityId"])
+            + _pf_varint(5, e["slot1Lamp"])
+            + _pf_varint(6, e["slot1Effect1"])
+            + _pf_varint(11, s2)
+            + _pf_varint(18, s3)
+            + _pf_varint(25, e["frameType"])
+            + _pf_varint(26, e["unlockedOnce"])
+            + _pf_varint(27, e["resetOnce"])
+            + _pf_varint(28, e["upgradedOnce"])
+        )
+        return _pf_bytes(4, body)
+
+    # 3. SellEquipment (0x1308) wire encoding + bisect fallback when one equip is rejected
+    box_equips = [_mk_eq(201, slot1Effect1=100), _mk_eq(202, slot1Effect1=200), _mk_eq(203, slot1Effect1=300), _mk_eq(204, slot1Lamp=EQUIPMENT_LAMP_YELLOW)]
+    sold_ids_log: list[int] = []
+
+    def _bisect_handler(cid: int, pl: bytes):
+        if cid == CMD_GET_ITEMS_PROTO:
+            pb = b"".join(_enc_eq_proto(e) for e in box_equips)
+            return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+        if cid == CMD_SELL_EQUIPMENT:
+            cnt, pos = decode_vlong(pl, 0)
+            ids = list(struct.unpack_from(f"<{cnt}q", pl, pos))
+            assert pos + cnt * 8 + 8 == len(pl)  # exact int64[] + int64 nonce layout
+            if 202 in ids:
+                return 11101, b""  # simulated Co-Op/ToP equipped rejection
+            sold_ids_log.extend(ids)
+            return 0, _make_common()
+        return 0, _make_common()
+
+    api_b = HeadlessApiClient("fake", 34210, transport=FakeTransport(_bisect_handler))
+    creds = AccountCredentials(name="eq1", guid="11111111-1111-1111-1111-111111111111", key="22222222-2222-2222-2222-222222222222")
+    runner_b = HeadlessRunner(creds, api=api_b, story_master_path=tmp_path / "none.json", accounts_dir=tmp_path)
+    inv = api_b.get_equipment_inventory()
+    assert len(inv) == 4 and inv[3]["slot1Lamp"] == EQUIPMENT_LAMP_YELLOW and inv[0]["slot2AbilityId"] == -1
+    sell_res = runner_b.sell_junk_equipments()
+    assert sell_res["ok"] is True and sell_res["sold"] == 2
+    assert sorted(sold_ids_log) == [201, 203]
+
+    # 4. Story + Event 11150 flow: declined stops cleanly; approved/auto-sell sells & resumes; 13001 stops cleanly
+    master_rows = [
+        [10010101, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, -1, 1],
+        [10010102, 1, 0, 6, -1, 0, 10010101, -1, -1, -1, -1, 0, 0, 0, -1, -1, 1],
+        [31430108, 1, 0, 6, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, -1, -1, 1],
+    ]
+    master_p = tmp_path / "sm.json"
+    master_p.write_text(json.dumps(master_rows), encoding="utf-8")
+    real_tpl = Path(__file__).resolve().parents[1] / "data" / "api" / "templates" / "story_upload_template.gz"
+
+    def _make_11150_runner(*, start_full: bool = True, stamina_13001: bool = False):
+        state = {"full": start_full, "plays": [], "sold": []}
+
+        def h(cid: int, pl: bytes):
+            if cid == CMD_GET_STORY_MODE_STATUS_PROTO:
+                return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+            if cid == CMD_GET_STORY_INFO_PROTO:
+                pb = _pf_bytes(1, _pf_varint(1, 2) + _pf_varint(2, 31430108) + _pf_varint(3, 0) + _pf_varint(4, 0))
+                return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+            if cid == CMD_GET_ITEMS_PROTO:
+                cnt_cat, pos = decode_vlong(pl, 0)
+                cats = list(struct.unpack_from(f"<{cnt_cat}i", pl, pos))
+                if cats == [7]:
+                    eqs = [_mk_eq(301), _mk_eq(302), _mk_eq(303, slot1Lamp=EQUIPMENT_LAMP_RED)]
+                    pb = b"".join(_enc_eq_proto(e) for e in eqs if e["insId"] not in state["sold"])
+                else:
+                    p0 = _pf_varint(1, 0) + _pf_bytes(3, _pf_varint(1, 9000) + _pf_varint(2, 1) + _pf_varint(3, 999))
+                    pb = _pf_bytes(1, _pf_varint(1, 9000) + _pf_varint(2, 1000)) + _pf_bytes(21, _pf_varint(1, 0) + _pf_bytes(2, p0))
+                return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(gzip.compress(pb))
+            if cid == CMD_SELL_EQUIPMENT:
+                cnt, pos = decode_vlong(pl, 0)
+                ids = list(struct.unpack_from(f"<{cnt}q", pl, pos))
+                state["sold"].extend(ids)
+                if len(state["sold"]) >= 2:
+                    state["full"] = False
+                return 0, _make_common()
+            if cid == CMD_PLAY_STORY_BATTLE:
+                sid = struct.unpack_from("<i", pl, 0)[0]
+                state["plays"].append(sid)
+                if stamina_13001:
+                    return 13001, b""
+                if state["full"]:
+                    return 11150, b""
+                return 0, _make_common() + struct.pack("<q", 0) + encode_str(f"KEY_{sid}")
+            if cid in (CMD_UPLOAD_MISSION_PROGRESS_PROTO, CMD_GET_RESULT_STORY_BATTLE_PROTO, CMD_GET_MISSION_REWARD_BULK_PROTO):
+                return 0, _make_common() + b"\x00" * 16
+            if cid == CMD_GET_PRESENT_BOX_PROTO:
+                return 0, _make_common() + struct.pack("<iii", 1, 100, 1) + encode_bytes_list(b"")
+            return 0, _make_common()
+
+        api = HeadlessApiClient("fake", 34210, transport=FakeTransport(h))
+        r = HeadlessRunner(creds, api=api, story_master_path=master_p, upload_template_path=real_tpl, accounts_dir=tmp_path)
+        return r, state
+
+    # 4a. Default OFF + user clicks No -> stops cleanly, 0 sold, does NOT spam stage 2
+    r_no, st_no = _make_11150_runner()
+    prompted = []
+    res_no = r_no.farm_story(
+        only_incomplete=True,
+        speed="turbo",
+        battle_delay=0.0,
+        inter_stage_delay=0.0,
+        auto_claim=False,
+        auto_sell_junk_equip=False,
+        on_equipment_full=lambda info: (prompted.append(info), False)[1],
+    )
+    assert res_no["status"] == "equipment_full"
+    assert res_no["equipment_full_reason"] == "declined"
+    assert res_no["equips_sold"] == 0 and res_no["failed"] == []
+    assert len(prompted) == 1 and prompted[0]["totalEquips"] == 3 and prompted[0]["junkCount"] == 2
+    assert st_no["plays"] == [10010101] and st_no["sold"] == []
+
+    # 4b. Default OFF + user clicks Yes -> sells 2 green equips, retries 10010101, clears BOTH stages!
+    r_yes, st_yes = _make_11150_runner()
+    res_yes = r_yes.farm_story(
+        only_incomplete=True,
+        speed="turbo",
+        battle_delay=0.0,
+        inter_stage_delay=0.0,
+        auto_claim=False,
+        auto_sell_junk_equip=False,
+        on_equipment_full=lambda info: True,
+    )
+    assert res_yes["status"] == "ok" and res_yes["cleared"] == 2 and res_yes["equips_sold"] == 2
+    assert res_yes["failed"] == [] and sorted(st_yes["sold"]) == [301, 302]
+
+    # 4c. Auto-sell ON on Events -> sells silently without prompting & clears event!
+    r_ev, st_ev = _make_11150_runner()
+    cb_called = []
+    res_ev = r_ev.farm_events(
+        only_incomplete=True,
+        speed="turbo",
+        battle_delay=0.0,
+        inter_stage_delay=0.0,
+        auto_claim=False,
+        auto_sell_junk_equip=True,
+        on_equipment_full=lambda info: (cb_called.append(info), False)[1],
+    )
+    assert res_ev["status"] == "ok" and res_ev["cleared"] == 1 and res_ev["equips_sold"] == 2
+    assert cb_called == [] and sorted(st_ev["sold"]) == [301, 302]
+
+    # 4d. Out of Energy (status=13001) stops cleanly with 0 CC spent
+    r_en, _ = _make_11150_runner(start_full=False, stamina_13001=True)
+    res_en = r_en.farm_story(only_incomplete=True, speed="turbo", battle_delay=0.0, inter_stage_delay=0.0, auto_claim=False)
+    assert res_en["status"] == "stamina_empty" and res_en["failed"] == []
+
+    # 5. Prefs default False + roundtrip, CLI --auto-sell-junk flag, and 11150/13001 error hints
+    assert FrownPrefs().auto_sell_junk_equip is False
+    save_prefs(FrownPrefs(auto_sell_junk_equip=True), accounts_dir=tmp_path)
+    assert load_prefs(accounts_dir=tmp_path).auto_sell_junk_equip is True
+    assert "Equipment inventory is full" in _format_error(CodebookError("err", status=11150))
+    assert "Out of Energy" in _format_error(CodebookError("err", status=13001))
+    ap = build_parser()
+    assert ap.parse_args(["story", "--auto-sell-junk"]).auto_sell_junk is True
+    assert ap.parse_args(["events", "--auto-sell-junk"]).auto_sell_junk is True
