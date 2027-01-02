@@ -410,7 +410,7 @@ def verify_prior_github_releases(repo: str, new_whl: Path, new_ver: str, tmp: Pa
         return
 
     new_t = _parse_ver(new_ver)
-    candidates: list[tuple[tuple[int, ...], str, str]] = []
+    candidates: list[tuple[tuple[int, ...], str, str, str]] = []
     for rel in releases:
         if rel.get("draft") or rel.get("prerelease"):
             continue
@@ -421,7 +421,7 @@ def verify_prior_github_releases(repo: str, new_whl: Path, new_ver: str, tmp: Pa
         for asset in rel.get("assets") or []:
             aname = str(asset.get("name") or "")
             if aname.endswith(".whl") and asset.get("browser_download_url"):
-                candidates.append((vt, tag.lstrip("vV"), str(asset["browser_download_url"])))
+                candidates.append((vt, tag.lstrip("vV"), aname, str(asset["browser_download_url"])))
                 break
 
     if not candidates:
@@ -438,10 +438,12 @@ def verify_prior_github_releases(repo: str, new_whl: Path, new_ver: str, tmp: Pa
     shutil.copy2(new_whl, served_new)
     srv.set_release(new_ver, served_new, _sha256(served_new))
 
-    for idx, (_vt, old_ver, old_url) in enumerate(targets):
+    for idx, (_vt, old_ver, old_name, old_url) in enumerate(targets):
         label = "oldest" if idx == 0 else "previous"
         print(f"      Upgrading {label} published release v{old_ver} -> v{new_ver}...")
-        old_whl = tmp / f"old_{old_ver}.whl"
+        dl_dir = tmp / f"dl_{old_ver}"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        old_whl = dl_dir / old_name
         req = urllib.request.Request(old_url, headers={"User-Agent": "frown-ci-verify"})
         with urllib.request.urlopen(req, timeout=30.0) as resp:
             old_whl.write_bytes(resp.read())
