@@ -5,6 +5,8 @@ A pure-Python headless farm bot for Dragon Ball Legends. It talks directly to th
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Target: Global Android & iOS (Beta)](https://img.shields.io/badge/target-Global%20Android%20%26%20iOS%20(Beta)-green.svg)](#android-ios--transfer-notes)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
+[![Discord](https://img.shields.io/badge/Discord-Join-5865F2.svg)](https://discord.gg/RrGzuTaXaw)
+[![YouTube Tutorial](https://img.shields.io/badge/YouTube-Setup%20Guide-FF0000.svg)](https://youtu.be/OxCMlXVGwQk)
 
 <p align="center">
   <img src="assets/preview.webp" alt="FROWN terminal UI demo" width="100%" />
@@ -13,6 +15,8 @@ A pure-Python headless farm bot for Dragon Ball Legends. It talks directly to th
 ## Install
 
 Requires **Python 3.11+** and a local Chromium browser (**Edge**, **Chrome**, or **Brave**) for Bandai's official CAPTCHA and Bandai Namco ID popups. A manual browser fallback (`--no-window`) is included if you don't have one installed.
+
+Prefer a walkthrough? Watch the [YouTube setup guide](https://youtu.be/OxCMlXVGwQk) or drop by the [Discord server](https://discord.gg/RrGzuTaXaw) if you run into anything.
 
 ```bash
 git clone https://github.com/Mik1703/frown.git

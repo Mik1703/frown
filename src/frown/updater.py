@@ -42,7 +42,7 @@ from frown.paths import DEFAULT_ACCOUNTS_DIR, DEFAULT_DATA_DIR, REPO_ROOT
 GITHUB_REPO = "Mik1703/frown"
 DEFAULT_MANIFEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest/download/release.json"
 DEFAULT_DOWNLOAD_BASE = f"https://github.com/{GITHUB_REPO}/releases/download"
-DEFAULT_CHECK_INTERVAL_S = 3600  # 1 hour cache between automatic startup checks
+DEFAULT_CHECK_INTERVAL_S = 0  # check on every launch (GitHub CDN manifest, 2.5s fail-open timeout)
 MAX_WHEEL_BYTES = 50 * 1024 * 1024  # 50 MiB sanity cap
 _USER_AGENT = f"frown-updater/{__version__}"
 

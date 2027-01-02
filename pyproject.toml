@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "frown"
-version = "0.3.1"
+version = "0.3.2"
 description = "FROWN — Headless farm bot, interactive TUI, and CLI for Dragon Ball Legends"
 readme = "README.md"
 license = {file = "LICENSE"}

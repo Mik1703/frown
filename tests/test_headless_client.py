@@ -2476,4 +2476,6 @@ def test_self_updater_version_security_locks_prefs_and_cli(tmp_path, monkeypatch
     a_up = ap.parse_args(["update", "--check"])
     assert a_up.cmd == "update" and a_up.check is True
     assert perform_self_check() == 0
-    assert __version__ == "0.3.1"
+    from frown.updater import DEFAULT_CHECK_INTERVAL_S
+    assert DEFAULT_CHECK_INTERVAL_S == 0
+    assert parse_version(__version__) >= (0, 3, 2)
